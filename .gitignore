@@ -1,0 +1,28 @@
+# Java / Maven
+booking-service/target/
+*.class
+*.jar
+*.war
+*.ear
+
+# Python / uv
+.venv/
+agent-service/.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+
+# Frontend / Node
+node_modules/
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Local env & IDE
+.env
+.env.local
+.DS_Store
+.idea/
+.vscode/
+*.log
