@@ -1,0 +1,99 @@
+{
+  "Comment": "Kohra Human-in-the-Loop Proposal Approval Workflow (PRD Section 9)",
+  "StartAt": "ValidateProposalGuardrails",
+  "States": {
+    "ValidateProposalGuardrails": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${ValidateProposalLambdaArn}",
+        "Payload.$": "$"
+      },
+      "ResultPath": "$.validation",
+      "Next": "IsProposalValid"
+    },
+    "IsProposalValid": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.validation.Payload.valid",
+          "BooleanEquals": true,
+          "Next": "WaitForExplicitHostApproval"
+        }
+      ],
+      "Default": "MarkProposalFailed"
+    },
+    "WaitForExplicitHostApproval": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke.waitForTaskToken",
+      "TimeoutSeconds": 1800,
+      "Parameters": {
+        "FunctionName": "${NotifyHostApprovalLambdaArn}",
+        "Payload": {
+          "proposalId.$": "$.proposalId",
+          "sourceStateVersion.$": "$.sourceStateVersion",
+          "taskToken.$": "$$.Task.Token"
+        }
+      },
+      "ResultPath": "$.hostDecision",
+      "Catch": [
+        {
+          "ErrorEquals": ["States.Timeout"],
+          "Next": "MarkProposalExpired"
+        }
+      ],
+      "Next": "CheckHostDecision"
+    },
+    "CheckHostDecision": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.hostDecision.decision",
+          "StringEquals": "APPROVED",
+          "Next": "CommitViaJavaBookingService"
+        }
+      ],
+      "Default": "MarkProposalRejected"
+    },
+    "CommitViaJavaBookingService": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${JavaBookingCommitLambdaArn}",
+        "Payload": {
+          "proposalId.$": "$.proposalId",
+          "expectedVersion.$": "$.sourceStateVersion",
+          "commitIdempotencyKey.$": "$.commitIdempotencyKey",
+          "actor.$": "$.hostDecision.hostActor"
+        }
+      },
+      "Catch": [
+        {
+          "ErrorEquals": ["StaleProposalException", "ConditionalCheckFailedException"],
+          "Next": "MarkProposalStale"
+        }
+      ],
+      "End": true
+    },
+    "MarkProposalRejected": {
+      "Type": "Pass",
+      "Result": { "status": "REJECTED" },
+      "End": true
+    },
+    "MarkProposalExpired": {
+      "Type": "Pass",
+      "Result": { "status": "EXPIRED" },
+      "End": true
+    },
+    "MarkProposalStale": {
+      "Type": "Pass",
+      "Result": { "status": "STALE" },
+      "End": true
+    },
+    "MarkProposalFailed": {
+      "Type": "Pass",
+      "Result": { "status": "FAILED" },
+      "End": true
+    }
+  }
+}
