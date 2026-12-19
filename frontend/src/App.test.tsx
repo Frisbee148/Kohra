@@ -1,0 +1,219 @@
+import { render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { describe, expect, it, vi } from 'vitest';
+import { App } from './App';
+import type { KohraApiClient } from './api';
+import type { AuditEvent, BookingStateSnapshot, Proposal } from './types';
+
+function makeSnapshot(overrides: Partial<BookingStateSnapshot> = {}): BookingStateSnapshot {
+  return {
+    weddingName: 'Sharma-Verma Winter Wedding (Simulated - New Delhi)',
+    simulatedData: true,
+    stateVersion: 1,
+    hostBudget: 25000,
+    trains: [
+      {
+        trainId: 'TR-12002',
+        name: 'Bhopal Shatabdi Express',
+        station: 'NDLS',
+        scheduledArrival: '08:30',
+        revisedArrival: '08:30',
+        delayMinutes: 0,
+        status: 'ON_TIME',
+      },
+    ],
+    guests: [
+      { guestId: 'G-01', name: 'Rajesh Sharma', trainId: 'TR-12002', groupId: 'GRP-SHARMA', child: false, guardianId: null, seatsRequired: 1 },
+      { guestId: 'G-03', name: 'Aarav Sharma', trainId: 'TR-12002', groupId: 'GRP-SHARMA', child: true, guardianId: 'G-01', seatsRequired: 1 },
+    ],
+    cabs: [
+      { cabId: 'CAB-01', label: 'Innova Crysta (Morning)', vendor: 'Simulated Delhi Cabs', capacity: 6, availableFrom: '08:00', availableUntil: '10:00', estimatedCost: 2800, pickupLocation: 'NDLS Gate 1', pickupInconvenienceScore: 1, simulated: true },
+      { cabId: 'CAB-03', label: 'Innova Hycross (Midday)', vendor: 'Simulated Capital Fleet', capacity: 6, availableFrom: '09:30', availableUntil: '13:30', estimatedCost: 3000, pickupLocation: 'NDLS Gate 2', pickupInconvenienceScore: 2, simulated: true },
+    ],
+    allocations: [
+      { allocationId: 'ALLOC-01', guestId: 'G-01', cabId: 'CAB-01', pickupTime: '08:45', seats: 1, status: 'CONFIRMED' },
+      { allocationId: 'ALLOC-03', guestId: 'G-03', cabId: 'CAB-01', pickupTime: '08:45', seats: 1, status: 'CONFIRMED' },
+    ],
+    cabOccupiedSeats: { 'CAB-01': 2, 'CAB-03': 0 },
+    proposals: [],
+    ...overrides,
+  };
+}
+
+const sampleProposal: Proposal = {
+  proposalId: 'PROP-DEMO1',
+  eventId: 'EVT-DEMO1',
+  sourceStateVersion: 1,
+  status: 'AWAITING_APPROVAL',
+  trainId: 'TR-12002',
+  delayMinutes: 150,
+  revisedArrival: '11:00',
+  solverStatus: 'OPTIMAL',
+  proposedAssignments: [
+    { guestId: 'G-01', cabId: 'CAB-03', pickupTime: '11:15', seats: 1 },
+    { guestId: 'G-03', cabId: 'CAB-03', pickupTime: '11:15', seats: 1 },
+  ],
+  unassignedGuestIds: [],
+  validationResult: {
+    valid: true,
+    checks: [
+      { rule: 'CAB_CAPACITY', passed: true, detail: 'Zero cab capacity violations.' },
+      { rule: 'GUARDIAN_CHILD_GROUPING', passed: true, detail: 'Guardian-child pairs preserved.' },
+    ],
+    reasons: [],
+  },
+  impactAnalysis: {
+    booking_status: 'PROPOSED_NOT_COMMITTED',
+    affected_guest_ids: ['G-01', 'G-03'],
+    affected_cab_ids: ['CAB-01', 'CAB-03'],
+    changed_assignments: [
+      { guestId: 'G-01', guestName: 'Rajesh Sharma', fromCabId: 'CAB-01', toCabId: 'CAB-03', fromPickupTime: '08:45', toPickupTime: '11:15', changed: true },
+      { guestId: 'G-03', guestName: 'Aarav Sharma', fromCabId: 'CAB-01', toCabId: 'CAB-03', fromPickupTime: '08:45', toPickupTime: '11:15', changed: true },
+    ],
+    untouched_guest_ids: [],
+    before_estimated_cost: 2800,
+    after_estimated_cost: 3000,
+    before_avg_waiting_minutes: 15,
+    after_avg_waiting_minutes: 15,
+    hard_constraint_summary: [
+      { rule: 'CAB_CAPACITY', passed: true, detail: 'Zero cab capacity violations.' },
+    ],
+    tradeoff_explanation: 'OR-Tools (OPTIMAL) reassigned 2 affected guests.',
+  },
+  approvedBy: null,
+  createdAt: '2026-12-19T06:00:00Z',
+  updatedAt: '2026-12-19T06:00:00Z',
+  failureReason: null,
+};
+
+const sampleAudit: AuditEvent[] = [
+  {
+    auditId: 'AUD-0001',
+    timestamp: '2026-12-19T06:00:00Z',
+    eventType: 'SAMPLE_DATA_LOADED',
+    stateVersion: 1,
+    actor: 'SYSTEM',
+    outcome: 'SUCCESS',
+    message: 'Loaded simulated wedding dataset',
+  },
+];
+
+function makeMockApi(overrides: Partial<KohraApiClient> = {}): KohraApiClient {
+  return {
+    getState: vi.fn().mockResolvedValue(makeSnapshot()),
+    loadSampleData: vi.fn().mockResolvedValue(makeSnapshot()),
+    getAudit: vi.fn().mockResolvedValue(sampleAudit),
+    submitDisruption: vi.fn().mockResolvedValue({
+      eventId: 'EVT-DEMO1',
+      status: 'AWAITING_APPROVAL',
+      extractedFacts: {
+        raw_message: 'Bhopal Shatabdi delayed 150 mins',
+        train_id: 'TR-12002',
+        train_name: 'Bhopal Shatabdi Express',
+        delay_minutes: 150,
+        revised_arrival: '11:00',
+        location: 'NDLS',
+        mentioned_guests: [],
+        needs_clarification: false,
+        clarification_questions: [],
+        extraction_source: 'deterministic-local',
+      },
+      proposal: sampleProposal,
+      validation: sampleProposal.validationResult,
+      impactAnalysis: sampleProposal.impactAnalysis,
+    }),
+    approveAndCommit: vi.fn().mockResolvedValue({
+      proposal: { ...sampleProposal, status: 'APPROVED' },
+      commit: { status: 'COMMITTED', newStateVersion: 2, message: 'Committed to v2' },
+    }),
+    rejectProposal: vi.fn().mockResolvedValue({ ...sampleProposal, status: 'REJECTED' }),
+    simulateConcurrency: vi.fn().mockResolvedValue({
+      cabId: 'CAB-02',
+      seatsPerRequest: 2,
+      results: [
+        { request: 1, outcome: 'SUCCESS' },
+        { request: 2, outcome: 'REJECTED', status: 409, error: { errorCode: 'CAPACITY_EXCEEDED', message: 'Cab full' } },
+      ],
+      cabOccupiedSeats: 4,
+      stateVersion: 2,
+    }),
+    ...overrides,
+  };
+}
+
+describe('Kohra Coordinator Dashboard', () => {
+  it('renders simulated data disclosure, KPI summary, cab cards, and audit log', async () => {
+    const api = makeMockApi();
+    render(<App api={api} />);
+
+    expect(await screen.findByText(/Simulated Data Notice:/i)).toBeInTheDocument();
+    expect(screen.getByText(/Bhopal Shatabdi Express/i)).toBeInTheDocument();
+    expect(screen.getByText(/Innova Crysta \(Morning\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/Aarav Sharma/i)).toBeInTheDocument();
+    expect(screen.getByText(/Loaded simulated wedding dataset/i)).toBeInTheDocument();
+  });
+
+  it('submits a fog delay message, displays side-by-side proposal impact, and approves commit', async () => {
+    const user = userEvent.setup();
+    const api = makeMockApi();
+    render(<App api={api} />);
+
+    await screen.findByText(/Innova Crysta \(Morning\)/i);
+
+    const textarea = screen.getByLabelText(/disruption message/i);
+    await user.type(textarea, 'Bhopal Shatabdi Express delayed by 2 hours 30 minutes due to fog');
+    await user.click(screen.getByRole('button', { name: /analyze & replan/i }));
+
+    expect(await screen.findByText(/PROPOSED — NOT YET COMMITTED/i)).toBeInTheDocument();
+    expect(screen.getByText(/PROP-DEMO1/i)).toBeInTheDocument();
+    expect(screen.getByText(/Zero cab capacity violations/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /approve & commit/i }));
+    await waitFor(() => {
+      expect(api.approveAndCommit).toHaveBeenCalledWith(
+        'PROP-DEMO1',
+        expect.objectContaining({ expectedVersion: 1 }),
+      );
+    });
+  });
+
+  it('displays clarification questions when disruption message is ambiguous', async () => {
+    const user = userEvent.setup();
+    const api = makeMockApi({
+      submitDisruption: vi.fn().mockResolvedValue({
+        eventId: 'EVT-CLARIFY',
+        status: 'NEEDS_CLARIFICATION',
+        clarificationQuestions: ['Which train is affected?'],
+        proposal: null,
+      }),
+    });
+    render(<App api={api} />);
+    await screen.findByText(/Innova Crysta \(Morning\)/i);
+
+    await user.type(screen.getByLabelText(/disruption message/i), 'Fog delay on morning train');
+    await user.click(screen.getByRole('button', { name: /analyze & replan/i }));
+
+    expect(await screen.findByText(/Which train is affected\?/i)).toBeInTheDocument();
+    expect(screen.getByLabelText(/clarification reply/i)).toBeInTheDocument();
+  });
+
+  it('rejects a proposal without mutating booking state and runs concurrency demo', async () => {
+    const user = userEvent.setup();
+    const api = makeMockApi({
+      getState: vi.fn().mockResolvedValue(makeSnapshot({ proposals: [sampleProposal] })),
+    });
+    render(<App api={api} />);
+
+    expect(await screen.findByText(/PROP-DEMO1/i)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /reject proposal/i }));
+    await waitFor(() => {
+      expect(api.rejectProposal).toHaveBeenCalledWith(
+        'PROP-DEMO1',
+        expect.objectContaining({ authToken: 'kohra-host-approve' }),
+      );
+    });
+
+    await user.click(screen.getByRole('button', { name: /run 2x2-seat concurrency race/i }));
+    expect(await screen.findByText(/CAPACITY_EXCEEDED/i)).toBeInTheDocument();
+  });
+});
