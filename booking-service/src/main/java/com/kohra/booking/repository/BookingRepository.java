@@ -33,6 +33,22 @@ public interface BookingRepository {
 
     CommitResult commitApprovedProposal(String proposalId, CommitProposalRequest request);
 
+    /** Moves every pending proposal past its expiresAt to EXPIRED and returns how many changed. */
+    int expireOverdueProposals();
+
+    /** Expires one pending proposal now (Step Functions approval timeout). No-op once it is settled. */
+    Proposal expireProposal(String proposalId);
+
+    void saveTaskToken(String proposalId, String taskToken);
+
+    Optional<String> getTaskToken(String proposalId);
+
+    DisruptionSession saveDisruptionSession(DisruptionSession session);
+
+    Optional<DisruptionSession> getDisruptionSession(String eventId);
+
+    List<DisruptionSession> listDisruptionSessions();
+
     void recordAuditEvent(AuditEvent event);
 
     List<AuditEvent> listAuditEvents();

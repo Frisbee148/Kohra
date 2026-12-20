@@ -6,10 +6,16 @@
       "Type": "Task",
       "Resource": "arn:aws:states:::lambda:invoke",
       "Parameters": {
-        "FunctionName": "${ValidateProposalLambdaArn}",
-        "Payload.$": "$"
+        "FunctionName": "${WorkflowFunctionArn}",
+        "Payload": {
+          "action": "validate",
+          "proposalId.$": "$.proposalId"
+        }
       },
       "ResultPath": "$.validation",
+      "Retry": [
+        { "ErrorEquals": ["States.ALL"], "IntervalSeconds": 2, "MaxAttempts": 3, "BackoffRate": 2 }
+      ],
       "Next": "IsProposalValid"
     },
     "IsProposalValid": {
@@ -24,23 +30,23 @@
       "Default": "MarkProposalFailed"
     },
     "WaitForExplicitHostApproval": {
+      "Comment": "Paused until the API reports the host's decision. Timeout equals PROPOSAL_TTL_SECONDS.",
       "Type": "Task",
       "Resource": "arn:aws:states:::lambda:invoke.waitForTaskToken",
       "TimeoutSeconds": 1800,
       "Parameters": {
-        "FunctionName": "${NotifyHostApprovalLambdaArn}",
+        "FunctionName": "${WorkflowFunctionArn}",
         "Payload": {
+          "action": "registerHostApproval",
           "proposalId.$": "$.proposalId",
-          "sourceStateVersion.$": "$.sourceStateVersion",
           "taskToken.$": "$$.Task.Token"
         }
       },
       "ResultPath": "$.hostDecision",
       "Catch": [
-        {
-          "ErrorEquals": ["States.Timeout"],
-          "Next": "MarkProposalExpired"
-        }
+        { "ErrorEquals": ["States.Timeout"], "ResultPath": "$.error", "Next": "ExpireProposal" },
+        { "ErrorEquals": ["HostRejected"], "ResultPath": "$.error", "Next": "MarkProposalRejected" },
+        { "ErrorEquals": ["ProposalAlreadyDecided"], "ResultPath": "$.error", "Next": "MarkAlreadyDecided" }
       ],
       "Next": "CheckHostDecision"
     },
@@ -56,22 +62,42 @@
       "Default": "MarkProposalRejected"
     },
     "CommitViaJavaBookingService": {
+      "Comment": "Safe to retry: every attempt carries the same commitIdempotencyKey.",
       "Type": "Task",
       "Resource": "arn:aws:states:::lambda:invoke",
       "Parameters": {
-        "FunctionName": "${JavaBookingCommitLambdaArn}",
+        "FunctionName": "${WorkflowFunctionArn}",
         "Payload": {
+          "action": "commit",
           "proposalId.$": "$.proposalId",
           "expectedVersion.$": "$.sourceStateVersion",
           "commitIdempotencyKey.$": "$.commitIdempotencyKey",
           "actor.$": "$.hostDecision.hostActor"
         }
       },
+      "ResultPath": "$.commit",
+      "Retry": [
+        { "ErrorEquals": ["StaleProposalException", "AuthorizationDenied"], "MaxAttempts": 0 },
+        { "ErrorEquals": ["States.ALL"], "IntervalSeconds": 1, "MaxAttempts": 4, "BackoffRate": 2 }
+      ],
       "Catch": [
-        {
-          "ErrorEquals": ["StaleProposalException", "ConditionalCheckFailedException"],
-          "Next": "MarkProposalStale"
+        { "ErrorEquals": ["StaleProposalException"], "ResultPath": "$.error", "Next": "MarkProposalStale" }
+      ],
+      "End": true
+    },
+    "ExpireProposal": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${WorkflowFunctionArn}",
+        "Payload": {
+          "action": "expire",
+          "proposalId.$": "$.proposalId"
         }
+      },
+      "ResultSelector": { "status.$": "$.Payload.status" },
+      "Retry": [
+        { "ErrorEquals": ["States.ALL"], "IntervalSeconds": 2, "MaxAttempts": 3, "BackoffRate": 2 }
       ],
       "End": true
     },
@@ -80,9 +106,9 @@
       "Result": { "status": "REJECTED" },
       "End": true
     },
-    "MarkProposalExpired": {
+    "MarkAlreadyDecided": {
       "Type": "Pass",
-      "Result": { "status": "EXPIRED" },
+      "Result": { "status": "ALREADY_DECIDED" },
       "End": true
     },
     "MarkProposalStale": {

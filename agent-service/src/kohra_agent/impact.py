@@ -3,6 +3,7 @@ from __future__ import annotations
 from kohra_agent.models import (
     BookingStateSnapshot,
     DisruptionImpactAnalysis,
+    ObjectiveWeights,
     OptimizerOutput,
     Train,
     ValidationResult,
@@ -16,6 +17,7 @@ def build_impact_analysis(
     affected_guest_ids: list[str],
     opt_output: OptimizerOutput,
     validation: ValidationResult,
+    weights: ObjectiveWeights | None = None,
 ) -> DisruptionImpactAnalysis:
     """
     Disruption Impact Analysis (PRD Section 13).
@@ -87,4 +89,5 @@ def build_impact_analysis(
         after_avg_waiting_minutes=after_avg_wait,  # type: ignore[arg-type]
         hard_constraint_summary=validation.checks,
         tradeoff_explanation=tradeoff,
+        objective_weights=weights,
     )

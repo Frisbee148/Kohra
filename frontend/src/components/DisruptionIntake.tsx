@@ -1,11 +1,16 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { CloudFog, Send, HelpCircle, Sparkles } from 'lucide-react';
-import type { DisruptionIntakeResponse } from '../types';
+import type { DisruptionIntakeResponse, ObjectiveWeights } from '../types';
+import { BALANCED, WeightControls } from './WeightControls';
 
 const DEMO_PRESETS = [
   {
     label: 'Fog Delay: Bhopal Shatabdi (+2h 30m)',
     text: 'Dense winter fog near Agra: Bhopal Shatabdi Express (TR-12002) is delayed by 2 hours 30 minutes arriving at NDLS.',
+  },
+  {
+    label: 'One Family Missed the Train',
+    text: "Rajesh Sharma's family missed the Bhopal Shatabdi and is arriving at 13:00.",
   },
   {
     label: 'Ambiguous Alert (Clarification)',
@@ -18,28 +23,37 @@ const DEMO_PRESETS = [
 ];
 
 interface Props {
-  onSubmit: (message: string, clarificationReply?: string) => Promise<void>;
+  onSubmit: (message: string, weights: ObjectiveWeights) => Promise<void>;
+  onClarify: (eventId: string, reply: string) => Promise<void>;
   loading: boolean;
   lastResponse: DisruptionIntakeResponse | null;
 }
 
-export function DisruptionIntake({ onSubmit, loading, lastResponse }: Props) {
+export function DisruptionIntake({ onSubmit, onClarify, loading, lastResponse }: Props) {
   const [message, setMessage] = useState('');
   const [clarificationReply, setClarificationReply] = useState('');
+  const [weights, setWeights] = useState(BALANCED);
 
   const needsClarification = lastResponse?.status === 'NEEDS_CLARIFICATION';
+
+  // After a page reload the unanswered conversation comes back from the server, with its message
+  const restoredMessage = lastResponse?.originalMessage;
+  useEffect(() => {
+    if (restoredMessage) setMessage((current) => current || restoredMessage);
+  }, [restoredMessage]);
 
   async function handleInitialSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (!message.trim()) return;
     setClarificationReply('');
-    await onSubmit(message.trim());
+    await onSubmit(message.trim(), weights);
   }
 
   async function handleClarificationSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (!clarificationReply.trim()) return;
-    await onSubmit(message.trim(), clarificationReply.trim());
+    if (!clarificationReply.trim() || !lastResponse) return;
+    await onClarify(lastResponse.eventId, clarificationReply.trim());
+    setClarificationReply('');
   }
 
   return (
@@ -89,6 +103,7 @@ export function DisruptionIntake({ onSubmit, loading, lastResponse }: Props) {
             className="w-full rounded-lg border border-stone-300 bg-stone-50/40 px-3.5 py-2.5 text-sm text-stone-900 placeholder:text-stone-400 focus:border-teal-600 focus:bg-white focus:outline-none"
           />
         </div>
+        <WeightControls weights={weights} onChange={setWeights} />
         <div className="flex items-center justify-end gap-2">
           <button
             type="submit"
@@ -110,6 +125,9 @@ export function DisruptionIntake({ onSubmit, loading, lastResponse }: Props) {
             </span>
             <span className="font-mono text-[11px] text-stone-500">
               source: {lastResponse.extractedFacts.extraction_source}
+              {lastResponse.agentRun && ` · planning: ${lastResponse.agentRun.mode}`}
+              {lastResponse.agentRun && lastResponse.agentRun.toolCalls.length > 0 &&
+                ` (${lastResponse.agentRun.toolCalls.length} tool calls)`}
             </span>
           </div>
           <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
@@ -140,6 +158,14 @@ export function DisruptionIntake({ onSubmit, loading, lastResponse }: Props) {
               </strong>
             </div>
           </div>
+          {lastResponse.extractedFacts.scope === 'GUESTS' && (
+            <p className="mt-2 text-stone-700">
+              Affects only: <strong>{lastResponse.extractedFacts.mentioned_guests.join(', ')}</strong>
+            </p>
+          )}
+          {lastResponse.agentRun?.summary && (
+            <p className="mt-2 text-stone-600">Agent note: {lastResponse.agentRun.summary}</p>
+          )}
         </div>
       )}
 

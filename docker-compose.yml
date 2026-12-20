@@ -1,0 +1,39 @@
+# The full stack on DynamoDB Local, using the same persistence code path as AWS:
+#   docker compose up --build      then open http://localhost:5173
+services:
+  dynamodb:
+    image: amazon/dynamodb-local:2.6.1
+    user: root # so it can write to the named volume
+    command: -jar DynamoDBLocal.jar -sharedDb -dbPath /data
+    volumes: ["dynamodb-data:/data"]
+    ports: ["8001:8000"]
+
+  booking:
+    build: ./booking-service
+    environment:
+      STORAGE_BACKEND: dynamodb
+      DYNAMODB_ENDPOINT: http://dynamodb:8000
+    depends_on: [dynamodb]
+    restart: on-failure # DynamoDB Local may need a moment before it accepts connections
+    ports: ["8080:8080"]
+
+  agent:
+    build: ./agent-service
+    environment:
+      BOOKING_SERVICE_URL: http://booking:8080
+    depends_on: [booking]
+    ports: ["8000:8000"]
+
+  frontend:
+    image: node:22-alpine
+    working_dir: /app
+    command: sh -c "npm ci && npm run dev -- --host 0.0.0.0"
+    environment:
+      VITE_PROXY_TARGET: http://agent:8000
+    volumes: ["./frontend:/app", "frontend-modules:/app/node_modules"]
+    depends_on: [agent]
+    ports: ["5173:5173"]
+
+volumes:
+  dynamodb-data:
+  frontend-modules:

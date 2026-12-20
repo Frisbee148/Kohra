@@ -10,14 +10,19 @@
     { "AttributeName": "sk", "KeyType": "RANGE" }
   ],
   "KeyPatterns": {
-    "WeddingMetadata": "pk=WEDDING#DEFAULT, sk=META (holds monotonic stateVersion & hostBudget)",
-    "Train": "pk=TRAIN#<trainId>, sk=META",
-    "Guest": "pk=GUEST#<guestId>, sk=META",
-    "Cab": "pk=CAB#<cabId>, sk=META",
-    "Allocation": "pk=ALLOCATION#<guestId>, sk=CURRENT",
-    "Proposal": "pk=PROPOSAL#<proposalId>, sk=META",
+    "_comment": "Operational state shares one partition so a single strongly consistent Query loads it. Entities are stored as JSON in the 'body' attribute.",
+    "WeddingMetadata": "pk=WEDDING#DEFAULT, sk=META (native attributes: revision, stateVersion, hostBudget). revision guards every write.",
+    "Train": "pk=WEDDING#DEFAULT, sk=TRAIN#<trainId>",
+    "Guest": "pk=WEDDING#DEFAULT, sk=GUEST#<guestId>",
+    "Cab": "pk=WEDDING#DEFAULT, sk=CAB#<cabId>",
+    "Allocation": "pk=WEDDING#DEFAULT, sk=ALLOCATION#<allocationId>",
+    "Proposal": "pk=WEDDING#DEFAULT, sk=PROPOSAL#<proposalId>",
+    "TaskToken": "pk=WEDDING#DEFAULT, sk=TASKTOKEN#<proposalId>",
+    "DisruptionSession": "pk=WEDDING#DEFAULT, sk=SESSION#<eventId>",
+    "EventOrdering": "pk=WEDDING#DEFAULT, sk=ORDERING#<trainId or GUEST:guestId>",
     "ProcessedEvent": "pk=EVENT#<eventId>, sk=IDEMPOTENCY",
     "ProcessedCommit": "pk=COMMIT#<commitIdempotencyKey>, sk=IDEMPOTENCY",
-    "AuditEvent": "pk=AUDIT#DEFAULT, sk=TS#<isoTimestamp>#<auditId>"
+    "ProcessedAllocation": "pk=ALLOCATE#<idempotencyKey>, sk=IDEMPOTENCY",
+    "AuditEvent": "pk=AUDIT#DEFAULT, sk=TS#<epochSeconds>.<nanos>#<auditId>"
   }
 }

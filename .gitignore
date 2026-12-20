@@ -27,3 +27,5 @@ frontend/.vite/
 .idea/
 .vscode/
 *.log
+
+.aws-sam/

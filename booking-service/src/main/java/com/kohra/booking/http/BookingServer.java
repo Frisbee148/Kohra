@@ -4,15 +4,20 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import com.kohra.booking.exception.BookingException;
+import com.kohra.booking.logging.StructuredLog;
 import com.kohra.booking.model.*;
 import com.kohra.booking.repository.BookingRepository;
 import io.javalin.Javalin;
 import io.javalin.json.JavalinJackson;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.List;
 import java.util.Map;
 
 public class BookingServer {
+
+    public static final String SERVICE_TOKEN_HEADER = "X-Kohra-Service-Token";
 
     public record GuestIdsRequest(List<String> guestIds) {}
 
@@ -23,12 +28,37 @@ public class BookingServer {
         return mapper;
     }
 
+    /** Development settings: no service token, any origin. */
     public static Javalin createApp(BookingRepository repository) {
+        return createApp(repository, new ServiceSettings(Map.of()));
+    }
+
+    public static Javalin createApp(BookingRepository repository, ServiceSettings settings) {
         ObjectMapper mapper = createObjectMapper();
         Javalin app = Javalin.create(config -> {
             config.jsonMapper(new JavalinJackson(mapper, false));
-            config.bundledPlugins.enableCors(cors -> cors.addRule(it -> it.anyHost()));
+            List<String> origins = settings.allowedOrigins();
+            if (!origins.isEmpty()) {
+                config.bundledPlugins.enableCors(cors -> cors.addRule(it ->
+                        it.allowHost(origins.getFirst(), origins.subList(1, origins.size()).toArray(String[]::new))));
+            } else if (!settings.production()) {
+                config.bundledPlugins.enableCors(cors -> cors.addRule(it -> it.anyHost()));
+            }
         });
+
+        byte[] serviceToken = settings.serviceToken().getBytes(StandardCharsets.UTF_8);
+        app.before("/api/*", ctx -> {
+            if (serviceToken.length == 0 || "OPTIONS".equals(ctx.method().name())) {
+                return;
+            }
+            String presented = ctx.header(SERVICE_TOKEN_HEADER);
+            if (presented == null
+                    || !MessageDigest.isEqual(serviceToken, presented.getBytes(StandardCharsets.UTF_8))) {
+                throw new BookingException("UNAUTHENTICATED", 401, "Missing or invalid service token");
+            }
+        });
+        app.after(ctx -> StructuredLog.request(
+                ctx.method().name(), ctx.path(), ctx.statusCode(), ctx.header("X-Correlation-Id")));
 
         app.exception(BookingException.class, (ex, ctx) -> {
             ctx.status(ex.getHttpStatus()).json(Map.of(
@@ -108,6 +138,38 @@ public class BookingServer {
         app.post("/api/proposals/{proposalId}/commit", ctx -> {
             CommitProposalRequest req = ctx.bodyAsClass(CommitProposalRequest.class);
             ctx.json(repository.commitApprovedProposal(ctx.pathParam("proposalId"), req));
+        });
+
+        app.post("/api/proposals/{proposalId}/expire", ctx ->
+                ctx.json(repository.expireProposal(ctx.pathParam("proposalId"))));
+
+        // The token can resume a paused approval workflow, so it is kept out of every proposal response
+        app.put("/api/proposals/{proposalId}/task-token", ctx -> {
+            repository.saveTaskToken(ctx.pathParam("proposalId"), ctx.bodyAsClass(TaskTokenRequest.class).taskToken());
+            ctx.status(204);
+        });
+
+        app.get("/api/proposals/{proposalId}/task-token", ctx -> {
+            String proposalId = ctx.pathParam("proposalId");
+            ctx.json(new TaskTokenRequest(repository.getTaskToken(proposalId)
+                    .orElseThrow(() -> new BookingException("TASK_TOKEN_NOT_FOUND", 404,
+                            "No approval workflow is waiting on " + proposalId))));
+        });
+
+        app.put("/api/disruption-sessions/{eventId}", ctx -> {
+            DisruptionSession session = ctx.bodyAsClass(DisruptionSession.class);
+            if (!ctx.pathParam("eventId").equals(session.eventId())) {
+                throw new BookingException("INVALID_SESSION", 400, "eventId in path and body must match");
+            }
+            ctx.json(repository.saveDisruptionSession(session));
+        });
+
+        app.get("/api/disruption-sessions", ctx -> ctx.json(repository.listDisruptionSessions()));
+
+        app.get("/api/disruption-sessions/{eventId}", ctx -> {
+            String eventId = ctx.pathParam("eventId");
+            ctx.json(repository.getDisruptionSession(eventId)
+                    .orElseThrow(() -> new BookingException("SESSION_NOT_FOUND", 404, "No disruption session: " + eventId)));
         });
 
         app.post("/api/audit", ctx -> {

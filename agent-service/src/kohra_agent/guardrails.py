@@ -93,7 +93,8 @@ def validate_proposal_deterministically(
         if guest.child and guest.guardianId:
             child_cab = final_guest_cab.get(guest.guestId)
             guardian_cab = final_guest_cab.get(guest.guardianId)
-            if child_cab is None or guardian_cab is None or child_cab != guardian_cab:
+            # Both unassigned (e.g. released together by hand) is not a separation
+            if child_cab != guardian_cab:
                 guardian = guests_by_id.get(guest.guardianId)
                 g_name = guardian.name if guardian else guest.guardianId
                 guardian_violations.append(

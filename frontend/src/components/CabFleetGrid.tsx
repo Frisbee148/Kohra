@@ -1,8 +1,18 @@
-import { TrainFront, MapPin, Clock, Shield } from 'lucide-react';
+import { TrainFront, MapPin, Clock, Shield, UserMinus } from 'lucide-react';
 import type { BookingStateSnapshot, Guest } from '../types';
+import { CabSeatControls } from './CabSeatControls';
 
-export function CabFleetGrid({ snapshot }: { snapshot: BookingStateSnapshot }) {
+interface Props {
+  snapshot: BookingStateSnapshot;
+  busy: boolean;
+  onAssign: (guestId: string, cabId: string, pickupTime: string) => Promise<void>;
+  onRelease: (allocationId: string, guestName: string) => Promise<void>;
+}
+
+export function CabFleetGrid({ snapshot, busy, onAssign, onRelease }: Props) {
   const guestsById = new Map<string, Guest>(snapshot.guests.map((g) => [g.guestId, g]));
+  const allocatedIds = new Set(snapshot.allocations.map((a) => a.guestId));
+  const unassignedGuests = snapshot.guests.filter((g) => !allocatedIds.has(g.guestId));
 
   return (
     <div className="space-y-6">
@@ -72,6 +82,12 @@ export function CabFleetGrid({ snapshot }: { snapshot: BookingStateSnapshot }) {
             CONFIRMED STATE · v{snapshot.stateVersion}
           </span>
         </div>
+
+        {unassignedGuests.length > 0 && (
+          <p className="mb-3 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950">
+            <strong>Without a cab:</strong> {unassignedGuests.map((g) => g.name).join(', ')}
+          </p>
+        )}
 
         <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
           {snapshot.cabs.map((cab) => {
@@ -148,7 +164,7 @@ export function CabFleetGrid({ snapshot }: { snapshot: BookingStateSnapshot }) {
                               key={alloc.allocationId}
                               className="flex items-center justify-between rounded-md bg-stone-50 px-2.5 py-1.5 text-xs"
                             >
-                              <div className="flex items-center gap-1.5">
+                              <div className="flex flex-wrap items-center gap-1.5">
                                 <span className="font-medium text-stone-800">
                                   {guest ? guest.name : alloc.guestId}
                                 </span>
@@ -161,9 +177,25 @@ export function CabFleetGrid({ snapshot }: { snapshot: BookingStateSnapshot }) {
                                     Child
                                   </span>
                                 )}
+                                {guest?.revisedArrival && (
+                                  <span title="No longer arriving with the train"
+                                    className="whitespace-nowrap rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900">
+                                    Own arrival {guest.revisedArrival}
+                                  </span>
+                                )}
                               </div>
-                              <span className="font-mono text-stone-500">
+                              <span className="flex items-center gap-1.5 whitespace-nowrap font-mono text-stone-500">
                                 {alloc.pickupTime} · {alloc.seats}s
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  aria-label={`Release ${guest?.name ?? alloc.guestId} from ${cab.cabId}`}
+                                  title="Release this seat"
+                                  onClick={() => onRelease(alloc.allocationId, guest?.name ?? alloc.guestId)}
+                                  className="rounded p-1 text-stone-400 hover:bg-rose-100 hover:text-rose-700 disabled:opacity-50"
+                                >
+                                  <UserMinus className="h-3.5 w-3.5" />
+                                </button>
                               </span>
                             </li>
                           );
@@ -171,6 +203,13 @@ export function CabFleetGrid({ snapshot }: { snapshot: BookingStateSnapshot }) {
                       </ul>
                     )}
                   </div>
+                  <CabSeatControls
+                    cab={cab}
+                    freeSeats={cab.capacity - occupied}
+                    unassignedGuests={unassignedGuests}
+                    busy={busy}
+                    onAssign={onAssign}
+                  />
                 </div>
               </div>
             );

@@ -1,0 +1,11 @@
+namespace Kohra {
+  entity Host, Coordinator, Agent, Workflow;
+  entity Wedding;
+  entity Proposal in [Wedding] { status: String };
+
+  action view, submitDisruption, manageDemo, manageBookings
+    appliesTo { principal: [Host, Coordinator, Agent, Workflow], resource: [Wedding] };
+
+  action requestApproval, approve, reject, commit
+    appliesTo { principal: [Host, Coordinator, Agent, Workflow], resource: [Proposal] };
+}

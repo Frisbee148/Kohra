@@ -23,6 +23,8 @@ class Guest(BaseModel):
     child: bool = False
     guardianId: Optional[str] = None
     seatsRequired: int = 1
+    # Set when the guest no longer travels on the train's timetable
+    revisedArrival: Optional[str] = None
 
 
 class Cab(BaseModel):
@@ -55,10 +57,10 @@ class ProposedAssignment(BaseModel):
 
 
 class ObjectiveWeights(BaseModel):
-    alpha_cost: float = 1.0
-    beta_waiting_time: float = 10.0
-    gamma_reassignment: float = 200.0
-    delta_inconvenience: float = 50.0
+    alpha_cost: float = Field(default=1.0, ge=0, le=1000)
+    beta_waiting_time: float = Field(default=10.0, ge=0, le=1000)
+    gamma_reassignment: float = Field(default=200.0, ge=0, le=1000)
+    delta_inconvenience: float = Field(default=50.0, ge=0, le=1000)
 
 
 class OptimizerInput(BaseModel):
@@ -117,6 +119,9 @@ class ExtractedDisruption(BaseModel):
     needs_clarification: bool = False
     clarification_questions: list[str] = Field(default_factory=list)
     extraction_source: str = "deterministic-local"
+    # TRAIN: everyone on the train. GUESTS: only affected_guest_ids; the train itself runs as scheduled.
+    scope: Literal["TRAIN", "GUESTS"] = "TRAIN"
+    affected_guest_ids: list[str] = Field(default_factory=list)
 
 
 class DisruptionImpactAnalysis(BaseModel):
@@ -131,6 +136,7 @@ class DisruptionImpactAnalysis(BaseModel):
     after_avg_waiting_minutes: float | Literal["unavailable"]
     hard_constraint_summary: list[ValidationCheck]
     tradeoff_explanation: str
+    objective_weights: Optional[ObjectiveWeights] = None
 
 
 class BookingStateSnapshot(BaseModel):

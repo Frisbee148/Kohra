@@ -17,6 +17,8 @@ export interface Guest {
   child: boolean;
   guardianId?: string | null;
   seatsRequired: number;
+  /** Set when the guest no longer arrives with the train. */
+  revisedArrival?: string | null;
 }
 
 export interface Cab {
@@ -70,6 +72,14 @@ export interface AssignmentChange {
   changed: boolean;
 }
 
+/** Same names as the backend's ObjectiveWeights. */
+export interface ObjectiveWeights {
+  alpha_cost: number;
+  beta_waiting_time: number;
+  gamma_reassignment: number;
+  delta_inconvenience: number;
+}
+
 export interface DisruptionImpactAnalysis {
   booking_status: string;
   affected_guest_ids: string[];
@@ -82,6 +92,7 @@ export interface DisruptionImpactAnalysis {
   after_avg_waiting_minutes: number | 'unavailable';
   hard_constraint_summary: ValidationCheck[];
   tradeoff_explanation: string;
+  objective_weights?: ObjectiveWeights | null;
 }
 
 export interface Proposal {
@@ -101,6 +112,8 @@ export interface Proposal {
   createdAt: string;
   updatedAt: string;
   failureReason?: string | null;
+  expiresAt?: string | null;
+  disruptionScope?: 'TRAIN' | 'GUESTS' | null;
 }
 
 export interface BookingStateSnapshot {
@@ -127,6 +140,7 @@ export interface ExtractedDisruption {
   needs_clarification: boolean;
   clarification_questions: string[];
   extraction_source: string;
+  scope?: 'TRAIN' | 'GUESTS';
 }
 
 export interface DisruptionIntakeResponse {
@@ -137,7 +151,37 @@ export interface DisruptionIntakeResponse {
   proposal?: Proposal | null;
   validation?: ValidationResult;
   impactAnalysis?: DisruptionImpactAnalysis;
-  error?: string;
+  originalMessage?: string | null;
+  agentRun?: {
+    mode: 'live' | 'deterministic' | 'deterministic-fallback';
+    toolCalls: Array<{ sequence: number; tool: string; outcome: string }>;
+    summary?: string;
+  };
+  error?: string | null;
+}
+
+export interface DisruptionSession {
+  eventId: string;
+  status: string;
+  originalMessage: string;
+  updatedAt?: string;
+}
+
+export interface CommitOutcome {
+  status: string;
+  newStateVersion: number | null;
+  message: string;
+}
+
+export interface StateChangeResult {
+  previousStateVersion: number;
+  stateVersion: number;
+  staleProposalIds: string[];
+}
+
+export interface HostCredentials {
+  hostActor: string;
+  authToken: string;
 }
 
 export interface AuditEvent {

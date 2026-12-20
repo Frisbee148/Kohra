@@ -5,14 +5,18 @@ interface Props {
   events: AuditEvent[];
   concurrencyResult: ConcurrencyDemoResult | null;
   busy: boolean;
+  pendingProposalCount: number;
   onRunConcurrencyTest: () => Promise<void>;
+  onSimulateStateChange: () => Promise<void>;
 }
 
 export function AuditHistory({
   events,
   concurrencyResult,
   busy,
+  pendingProposalCount,
   onRunConcurrencyTest,
+  onSimulateStateChange,
 }: Props) {
   return (
     <div className="grid gap-6 lg:grid-cols-3">
@@ -33,6 +37,22 @@ export function AuditHistory({
         >
           Run 2x2-Seat Concurrency Race on CAB-02
         </button>
+
+        <p className="mt-4 border-t border-stone-100 pt-3 text-xs text-stone-600">
+          Books and releases one seat, as another coordinator might, while a proposal is waiting. Approving that
+          proposal is then refused.
+        </p>
+        <button
+          type="button"
+          disabled={busy || pendingProposalCount === 0}
+          onClick={onSimulateStateChange}
+          className="mt-2 w-full rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs font-semibold text-amber-950 transition hover:bg-amber-100 disabled:opacity-50"
+        >
+          Simulate Concurrent State Change (Make Proposal Stale)
+        </button>
+        {pendingProposalCount === 0 && (
+          <p className="mt-1.5 text-[11px] text-stone-500">Submit a disruption first: no proposal is waiting.</p>
+        )}
 
         {concurrencyResult && (
           <div className="mt-3 space-y-2 rounded-lg border border-stone-200 bg-stone-50 p-3 text-xs">

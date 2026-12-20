@@ -1,21 +1,34 @@
 package com.kohra.booking.repository;
 
 import com.kohra.booking.exception.BookingException;
+import com.kohra.booking.logging.StructuredLog;
 import com.kohra.booking.model.*;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalTime;
 import java.util.*;
 import java.util.concurrent.locks.ReentrantLock;
 
+/**
+ * In-memory booking engine holding every booking rule. Used directly for local development, and as the
+ * per-operation rule engine inside {@link DynamoDbBookingRepository}.
+ */
 public class LocalTransactionalBookingRepository implements BookingRepository {
 
     public static final String DEFAULT_HOST_TOKEN = "kohra-host-approve";
+    public static final Duration DEFAULT_PROPOSAL_TTL = Duration.ofMinutes(30);
     private static final String WEDDING_NAME = "Sharma-Verma Winter Wedding (Simulated - New Delhi)";
     private static final double DEFAULT_HOST_BUDGET = 25000.0;
 
     private final ReentrantLock txLock = new ReentrantLock(true);
     private final String requiredHostToken;
+    private final Clock clock;
+    private final Duration proposalTtl;
+    private boolean logAudits = true;
 
     private long stateVersion = 0L;
     private double hostBudget = DEFAULT_HOST_BUDGET;
@@ -25,37 +38,99 @@ public class LocalTransactionalBookingRepository implements BookingRepository {
     private final Map<String, Cab> cabs = new LinkedHashMap<>();
     private final Map<String, Allocation> allocations = new LinkedHashMap<>();
     private final Map<String, Proposal> proposals = new LinkedHashMap<>();
+    private final Map<String, DisruptionSession> sessions = new LinkedHashMap<>();
+    private final Map<String, String> taskTokens = new HashMap<>();
     private final List<AuditEvent> auditEvents = new ArrayList<>();
 
     private final Map<String, Allocation> allocationIdempotency = new HashMap<>();
     private final Map<String, EventIngestResult> processedEvents = new HashMap<>();
     private final Map<String, CommitResult> processedCommits = new HashMap<>();
-    private final Map<String, Instant> trainLatestEventTimestamp = new HashMap<>();
+    /** Keyed by trainId for train-wide events and by "GUEST:" + guestId for guest-scoped ones. */
+    private final Map<String, Instant> latestEventTimestamps = new HashMap<>();
 
     public LocalTransactionalBookingRepository() {
         this(System.getenv().getOrDefault("KOHRA_HOST_TOKEN", DEFAULT_HOST_TOKEN));
     }
 
     public LocalTransactionalBookingRepository(String requiredHostToken) {
+        this(requiredHostToken, Clock.systemUTC(), proposalTtlFromEnv());
+    }
+
+    public LocalTransactionalBookingRepository(String requiredHostToken, Clock clock, Duration proposalTtl) {
         this.requiredHostToken = requiredHostToken;
+        this.clock = clock;
+        this.proposalTtl = proposalTtl;
+    }
+
+    static Duration proposalTtlFromEnv() {
+        String seconds = System.getenv("PROPOSAL_TTL_SECONDS");
+        return seconds == null || seconds.isBlank()
+                ? DEFAULT_PROPOSAL_TTL : Duration.ofSeconds(Long.parseLong(seconds.trim()));
+    }
+
+    /** For engines whose outcome is only final once an outer store has accepted it. */
+    void disableAuditLogging() {
+        logAudits = false;
+    }
+
+    void importState(RepositoryState state) {
+        txLock.lock();
+        try {
+            clearUnsafe();
+            stateVersion = state.stateVersion();
+            hostBudget = state.hostBudget();
+            trains.putAll(state.trains());
+            guests.putAll(state.guests());
+            cabs.putAll(state.cabs());
+            allocations.putAll(state.allocations());
+            proposals.putAll(state.proposals());
+            sessions.putAll(state.sessions());
+            taskTokens.putAll(state.taskTokens());
+            allocationIdempotency.putAll(state.allocationIdempotency());
+            processedEvents.putAll(state.processedEvents());
+            processedCommits.putAll(state.processedCommits());
+            latestEventTimestamps.putAll(state.latestEventTimestamps());
+            auditEvents.addAll(state.auditEvents());
+        } finally {
+            txLock.unlock();
+        }
+    }
+
+    RepositoryState exportState() {
+        txLock.lock();
+        try {
+            return new RepositoryState(stateVersion, hostBudget,
+                    new LinkedHashMap<>(trains), new LinkedHashMap<>(guests), new LinkedHashMap<>(cabs),
+                    new LinkedHashMap<>(allocations), new LinkedHashMap<>(proposals), new LinkedHashMap<>(sessions),
+                    new HashMap<>(taskTokens), new HashMap<>(allocationIdempotency), new HashMap<>(processedEvents),
+                    new HashMap<>(processedCommits), new HashMap<>(latestEventTimestamps), new ArrayList<>(auditEvents));
+        } finally {
+            txLock.unlock();
+        }
+    }
+
+    private void clearUnsafe() {
+        trains.clear();
+        guests.clear();
+        cabs.clear();
+        allocations.clear();
+        proposals.clear();
+        sessions.clear();
+        taskTokens.clear();
+        auditEvents.clear();
+        allocationIdempotency.clear();
+        processedEvents.clear();
+        processedCommits.clear();
+        latestEventTimestamps.clear();
     }
 
     @Override
     public BookingStateSnapshot loadSampleData() {
         txLock.lock();
         try {
-            trains.clear();
-            guests.clear();
-            cabs.clear();
-            allocations.clear();
-            proposals.clear();
-            auditEvents.clear();
-            allocationIdempotency.clear();
-            processedEvents.clear();
-            processedCommits.clear();
-            trainLatestEventTimestamp.clear();
+            clearUnsafe();
 
-            Instant now = Instant.now();
+            Instant now = clock.instant();
             hostBudget = DEFAULT_HOST_BUDGET;
             stateVersion = 1L;
 
@@ -111,6 +186,7 @@ public class LocalTransactionalBookingRepository implements BookingRepository {
     public BookingStateSnapshot getStateSnapshot() {
         txLock.lock();
         try {
+            expireOverdueUnsafe();
             return buildSnapshotUnsafe();
         } finally {
             txLock.unlock();
@@ -189,6 +265,8 @@ public class LocalTransactionalBookingRepository implements BookingRepository {
                                 + " (window " + cab.availableFrom() + "-" + cab.availableUntil() + ")");
             }
 
+            verifyManualAssignmentUnsafe(request, cab);
+
             String allocationId = "ALLOC-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
             Allocation created = new Allocation(allocationId, request.guestId(), cab.cabId(),
                     request.pickupTime() != null ? request.pickupTime() : cab.availableFrom(),
@@ -245,7 +323,7 @@ public class LocalTransactionalBookingRepository implements BookingRepository {
                 return dup;
             }
 
-            Instant ts = request.eventTimestamp() != null ? request.eventTimestamp() : Instant.now();
+            Instant ts = request.eventTimestamp() != null ? request.eventTimestamp() : clock.instant();
 
             if (request.trainId() != null && !request.trainId().isBlank()) {
                 Train train = trains.get(request.trainId());
@@ -253,8 +331,20 @@ public class LocalTransactionalBookingRepository implements BookingRepository {
                     throw new BookingException("TRAIN_NOT_FOUND", 404, "Train not found: " + request.trainId());
                 }
 
-                // Out-of-order protection per train
-                Instant latestTs = trainLatestEventTimestamp.get(request.trainId());
+                // Out-of-order protection: per train for train-wide events, per guest for guest-scoped ones
+                List<String> scopedGuestIds = request.guestScoped() ? request.affectedGuestIds() : List.of();
+                for (String guestId : scopedGuestIds) {
+                    Guest guest = guests.get(guestId);
+                    if (guest == null || !guest.trainId().equals(request.trainId())) {
+                        throw new BookingException("GUEST_NOT_ON_TRAIN", 422,
+                                "Guest " + guestId + " is not booked on " + request.trainId());
+                    }
+                }
+                List<String> orderingKeys = request.guestScoped()
+                        ? scopedGuestIds.stream().map(id -> "GUEST:" + id).toList()
+                        : List.of(request.trainId());
+                Instant latestTs = orderingKeys.stream().map(latestEventTimestamps::get)
+                        .filter(Objects::nonNull).max(Comparator.naturalOrder()).orElse(null);
                 if (latestTs != null && ts.isBefore(latestTs)) {
                     EventIngestResult stale = new EventIngestResult(
                             request.eventId(), "OUT_OF_ORDER_IGNORED", false, true, stateVersion,
@@ -265,9 +355,20 @@ public class LocalTransactionalBookingRepository implements BookingRepository {
                     return stale;
                 }
 
-                Train updated = train.withDelay(request.delayMinutes(), request.revisedArrival(), ts);
-                trains.put(train.trainId(), updated);
-                trainLatestEventTimestamp.put(train.trainId(), ts);
+                Set<String> touchedGuests = new HashSet<>();
+                if (request.guestScoped()) {
+                    for (String guestId : scopedGuestIds) {
+                        guests.computeIfPresent(guestId, (id, g) -> g.withRevisedArrival(request.revisedArrival()));
+                    }
+                    touchedGuests.addAll(scopedGuestIds);
+                } else {
+                    trains.put(train.trainId(), train.withDelay(request.delayMinutes(), request.revisedArrival(), ts));
+                    guests.values().stream()
+                            .filter(g -> g.trainId().equals(train.trainId()) && g.revisedArrival() == null)
+                            .forEach(g -> touchedGuests.add(g.guestId()));
+                }
+                orderingKeys.forEach(key -> latestEventTimestamps.put(key, ts));
+                supersedePendingProposalsUnsafe(request.eventId(), touchedGuests);
             }
 
             EventIngestResult accepted = new EventIngestResult(
@@ -275,7 +376,9 @@ public class LocalTransactionalBookingRepository implements BookingRepository {
                     "Disruption event accepted for processing");
             processedEvents.put(request.eventId(), accepted);
             appendAudit("DISRUPTION_EVENT_RECEIVED", request.eventId(), null, "EVENT_PROCESSOR", "ACCEPTED",
-                    "Received disruption event for train " + request.trainId() + " (delay " + request.delayMinutes() + " min)",
+                    "Received disruption event for "
+                            + (request.guestScoped() ? request.affectedGuestIds().size() + " guest(s) on train " : "train ")
+                            + request.trainId() + " (delay " + request.delayMinutes() + " min)",
                     Map.of("trainId", String.valueOf(request.trainId()), "delayMinutes", request.delayMinutes(),
                             "revisedArrival", String.valueOf(request.revisedArrival())));
             return accepted;
@@ -297,6 +400,11 @@ public class LocalTransactionalBookingRepository implements BookingRepository {
                 throw new BookingException("APPROVAL_BYPASS_FORBIDDEN", 403,
                         "Proposals cannot be created in APPROVED or COMMITTED status; explicit host approval is required");
             }
+            if (proposals.containsKey(proposal.proposalId())) {
+                throw new BookingException("PROPOSAL_ALREADY_EXISTS", 409,
+                        "Proposal " + proposal.proposalId() + " already exists and cannot be overwritten");
+            }
+            Instant now = clock.instant();
             Proposal toSave = new Proposal(
                     proposal.proposalId(),
                     proposal.eventId(),
@@ -311,9 +419,12 @@ public class LocalTransactionalBookingRepository implements BookingRepository {
                     proposal.validationResult() != null ? Map.copyOf(proposal.validationResult()) : Map.of(),
                     proposal.impactAnalysis() != null ? Map.copyOf(proposal.impactAnalysis()) : Map.of(),
                     null,
-                    proposal.createdAt() != null ? proposal.createdAt() : Instant.now(),
-                    Instant.now(),
-                    proposal.failureReason()
+                    proposal.createdAt() != null ? proposal.createdAt() : now,
+                    now,
+                    proposal.failureReason(),
+                    // Always server-assigned, so a caller cannot extend a proposal's lifetime
+                    now.plus(proposalTtl),
+                    proposal.disruptionScope() != null ? proposal.disruptionScope() : Proposal.SCOPE_TRAIN
             );
             proposals.put(toSave.proposalId(), toSave);
             appendAudit("PROPOSAL_CREATED", toSave.eventId(), toSave.proposalId(), "AGENT_ORCHESTRATOR", toSave.status().name(),
@@ -330,6 +441,7 @@ public class LocalTransactionalBookingRepository implements BookingRepository {
     public Optional<Proposal> getProposal(String proposalId) {
         txLock.lock();
         try {
+            expireOverdueUnsafe();
             return Optional.ofNullable(proposals.get(proposalId));
         } finally {
             txLock.unlock();
@@ -340,6 +452,7 @@ public class LocalTransactionalBookingRepository implements BookingRepository {
     public List<Proposal> listProposals() {
         txLock.lock();
         try {
+            expireOverdueUnsafe();
             return new ArrayList<>(proposals.values());
         } finally {
             txLock.unlock();
@@ -355,6 +468,15 @@ public class LocalTransactionalBookingRepository implements BookingRepository {
             if (proposal == null) {
                 throw new BookingException("PROPOSAL_NOT_FOUND", 404, "Proposal not found: " + proposalId);
             }
+            // Retrying an approval whose response was lost must not fail or change anything
+            if (proposal.status() == ProposalStatus.COMMITTED) {
+                return proposal;
+            }
+            proposal = expireIfOverdueUnsafe(proposal);
+            failIfExpired(proposal);
+            if (proposal.status() == ProposalStatus.APPROVED) {
+                return proposal;
+            }
             if (proposal.status() != ProposalStatus.AWAITING_APPROVAL && proposal.status() != ProposalStatus.PROPOSED) {
                 throw new BookingException("INVALID_PROPOSAL_STATE", 409,
                         "Proposal " + proposalId + " cannot be approved from status " + proposal.status());
@@ -362,14 +484,14 @@ public class LocalTransactionalBookingRepository implements BookingRepository {
             if (proposal.sourceStateVersion() != stateVersion) {
                 Proposal stale = proposal.withStatus(ProposalStatus.STALE, decision.hostActor(),
                         "Proposal based on stale state v" + proposal.sourceStateVersion() + " (current v" + stateVersion + ")",
-                        Instant.now());
+                        clock.instant());
                 proposals.put(proposalId, stale);
                 appendAudit("PROPOSAL_STALE_AT_APPROVAL", proposal.eventId(), proposalId, decision.hostActor(), "REJECTED",
                         stale.failureReason(), Map.of("sourceVersion", proposal.sourceStateVersion(), "currentVersion", stateVersion));
                 throw new BookingException("STALE_PROPOSAL", 409, stale.failureReason());
             }
 
-            Proposal approved = proposal.withStatus(ProposalStatus.APPROVED, decision.hostActor(), null, Instant.now());
+            Proposal approved = proposal.withStatus(ProposalStatus.APPROVED, decision.hostActor(), null, clock.instant());
             proposals.put(proposalId, approved);
             appendAudit("PROPOSAL_APPROVED", proposal.eventId(), proposalId, decision.hostActor(), "APPROVED",
                     "Host " + decision.hostActor() + " explicitly approved proposal " + proposalId,
@@ -389,12 +511,18 @@ public class LocalTransactionalBookingRepository implements BookingRepository {
             if (proposal == null) {
                 throw new BookingException("PROPOSAL_NOT_FOUND", 404, "Proposal not found: " + proposalId);
             }
-            if (proposal.status() == ProposalStatus.COMMITTED) {
-                throw new BookingException("INVALID_PROPOSAL_STATE", 409, "Committed proposal cannot be rejected");
+            if (proposal.status() == ProposalStatus.REJECTED) {
+                return proposal;
+            }
+            proposal = expireIfOverdueUnsafe(proposal);
+            failIfExpired(proposal);
+            if (!proposal.isPending()) {
+                throw new BookingException("INVALID_PROPOSAL_STATE", 409,
+                        "Proposal " + proposalId + " cannot be rejected from status " + proposal.status());
             }
             String reason = (decision.reason() != null && !decision.reason().isBlank())
                     ? decision.reason() : "Rejected by host";
-            Proposal rejected = proposal.withStatus(ProposalStatus.REJECTED, decision.hostActor(), reason, Instant.now());
+            Proposal rejected = proposal.withStatus(ProposalStatus.REJECTED, decision.hostActor(), reason, clock.instant());
             proposals.put(proposalId, rejected);
             appendAudit("PROPOSAL_REJECTED", proposal.eventId(), proposalId, decision.hostActor(), "REJECTED",
                     "Host " + decision.hostActor() + " rejected proposal " + proposalId + ": " + reason,
@@ -429,6 +557,9 @@ public class LocalTransactionalBookingRepository implements BookingRepository {
                 throw new BookingException("PROPOSAL_NOT_FOUND", 404, "Proposal not found: " + proposalId);
             }
 
+            proposal = expireIfOverdueUnsafe(proposal);
+            failIfExpired(proposal);
+
             // Independent approval verification
             if (proposal.status() != ProposalStatus.APPROVED) {
                 appendAudit("COMMIT_REJECTED_UNAPPROVED", proposal.eventId(), proposalId,
@@ -443,7 +574,7 @@ public class LocalTransactionalBookingRepository implements BookingRepository {
             if (proposal.sourceStateVersion() != stateVersion || request.expectedVersion() != stateVersion) {
                 String msg = "Stale proposal rejected at commit: proposal version v" + proposal.sourceStateVersion()
                         + ", expected v" + request.expectedVersion() + ", current state v" + stateVersion;
-                Proposal stale = proposal.withStatus(ProposalStatus.STALE, proposal.approvedBy(), msg, Instant.now());
+                Proposal stale = proposal.withStatus(ProposalStatus.STALE, proposal.approvedBy(), msg, clock.instant());
                 proposals.put(proposalId, stale);
                 appendAudit("COMMIT_REJECTED_STALE", proposal.eventId(), proposalId,
                         request.actor() != null ? request.actor() : "BOOKING_SERVICE", "REJECTED",
@@ -471,13 +602,13 @@ public class LocalTransactionalBookingRepository implements BookingRepository {
             allocations.clear();
             allocations.putAll(candidateAllocations);
 
-            if (proposal.trainId() != null && trains.containsKey(proposal.trainId()) && proposal.revisedArrival() != null) {
+            if (!proposal.isGuestScoped() && proposal.trainId() != null && trains.containsKey(proposal.trainId()) && proposal.revisedArrival() != null) {
                 Train t = trains.get(proposal.trainId());
-                trains.put(t.trainId(), t.withDelay(proposal.delayMinutes(), proposal.revisedArrival(), Instant.now()));
+                trains.put(t.trainId(), t.withDelay(proposal.delayMinutes(), proposal.revisedArrival(), clock.instant()));
             }
 
             stateVersion++;
-            Proposal committed = proposal.withStatus(ProposalStatus.COMMITTED, proposal.approvedBy(), null, Instant.now());
+            Proposal committed = proposal.withStatus(ProposalStatus.COMMITTED, proposal.approvedBy(), null, clock.instant());
             proposals.put(proposalId, committed);
 
             CommitResult result = new CommitResult(
@@ -495,6 +626,98 @@ public class LocalTransactionalBookingRepository implements BookingRepository {
                     result.message(),
                     Map.of("newStateVersion", stateVersion, "updatedAssignments", proposal.proposedAssignments().size()));
             return result;
+        } finally {
+            txLock.unlock();
+        }
+    }
+
+    @Override
+    public int expireOverdueProposals() {
+        txLock.lock();
+        try {
+            return expireOverdueUnsafe();
+        } finally {
+            txLock.unlock();
+        }
+    }
+
+    @Override
+    public Proposal expireProposal(String proposalId) {
+        txLock.lock();
+        try {
+            Proposal proposal = requireProposalUnsafe(proposalId);
+            // An approval that beat the timeout wins; only an undecided proposal is expired here
+            boolean undecided = proposal.status() == ProposalStatus.AWAITING_APPROVAL
+                    || proposal.status() == ProposalStatus.PROPOSED;
+            return undecided ? markExpiredUnsafe(proposal, "Host approval window elapsed") : proposal;
+        } finally {
+            txLock.unlock();
+        }
+    }
+
+    @Override
+    public void saveTaskToken(String proposalId, String taskToken) {
+        if (taskToken == null || taskToken.isBlank()) {
+            throw new BookingException("INVALID_TASK_TOKEN", 400, "taskToken is required");
+        }
+        txLock.lock();
+        try {
+            requireProposalUnsafe(proposalId);
+            taskTokens.put(proposalId, taskToken);
+        } finally {
+            txLock.unlock();
+        }
+    }
+
+    @Override
+    public Optional<String> getTaskToken(String proposalId) {
+        txLock.lock();
+        try {
+            return Optional.ofNullable(taskTokens.get(proposalId));
+        } finally {
+            txLock.unlock();
+        }
+    }
+
+    @Override
+    public DisruptionSession saveDisruptionSession(DisruptionSession session) {
+        if (session == null || session.eventId() == null || session.eventId().isBlank() || session.status() == null) {
+            throw new BookingException("INVALID_SESSION", 400, "eventId and status are required");
+        }
+        txLock.lock();
+        try {
+            DisruptionSession previous = sessions.get(session.eventId());
+            Instant now = clock.instant();
+            DisruptionSession saved = new DisruptionSession(
+                    session.eventId(), session.status(), session.originalMessage(),
+                    session.clarificationReplies() != null ? session.clarificationReplies() : List.of(),
+                    session.clarificationQuestions() != null ? session.clarificationQuestions() : List.of(),
+                    session.extractedFacts(), session.weights(), session.proposalId(), session.error(),
+                    previous != null ? previous.createdAt() : now, now);
+            sessions.put(saved.eventId(), saved);
+            return saved;
+        } finally {
+            txLock.unlock();
+        }
+    }
+
+    @Override
+    public Optional<DisruptionSession> getDisruptionSession(String eventId) {
+        txLock.lock();
+        try {
+            return Optional.ofNullable(sessions.get(eventId));
+        } finally {
+            txLock.unlock();
+        }
+    }
+
+    @Override
+    public List<DisruptionSession> listDisruptionSessions() {
+        txLock.lock();
+        try {
+            return sessions.values().stream()
+                    .sorted(Comparator.comparing(DisruptionSession::updatedAt).reversed())
+                    .toList();
         } finally {
             txLock.unlock();
         }
@@ -520,12 +743,99 @@ public class LocalTransactionalBookingRepository implements BookingRepository {
         }
     }
 
+    private Proposal requireProposalUnsafe(String proposalId) {
+        Proposal proposal = proposals.get(proposalId);
+        if (proposal == null) {
+            throw new BookingException("PROPOSAL_NOT_FOUND", 404, "Proposal not found: " + proposalId);
+        }
+        return proposal;
+    }
+
+    private int expireOverdueUnsafe() {
+        int expired = 0;
+        for (Proposal proposal : List.copyOf(proposals.values())) {
+            if (expireIfOverdueUnsafe(proposal) != proposal) {
+                expired++;
+            }
+        }
+        return expired;
+    }
+
+    private Proposal expireIfOverdueUnsafe(Proposal proposal) {
+        boolean overdue = proposal.isPending() && proposal.expiresAt() != null
+                && !clock.instant().isBefore(proposal.expiresAt());
+        return overdue ? markExpiredUnsafe(proposal, "Proposal expired at " + proposal.expiresAt()) : proposal;
+    }
+
+    private Proposal markExpiredUnsafe(Proposal proposal, String reason) {
+        Proposal expired = proposal.withStatus(ProposalStatus.EXPIRED, null, reason, clock.instant());
+        proposals.put(proposal.proposalId(), expired);
+        appendAudit("PROPOSAL_EXPIRED", proposal.eventId(), proposal.proposalId(), "BOOKING_SERVICE", "EXPIRED",
+                reason, Map.of("previousStatus", proposal.status().name()));
+        return expired;
+    }
+
+    private void failIfExpired(Proposal proposal) {
+        if (proposal.status() == ProposalStatus.EXPIRED) {
+            throw new BookingException("PROPOSAL_EXPIRED", 409,
+                    "Proposal " + proposal.proposalId() + " has expired; submit the disruption again to replan");
+        }
+    }
+
+    /** A newer alert about the same guests makes any plan built on the older arrival time obsolete. */
+    private void supersedePendingProposalsUnsafe(String eventId, Set<String> touchedGuests) {
+        for (Proposal proposal : List.copyOf(proposals.values())) {
+            boolean overlaps = proposal.proposedAssignments().stream().anyMatch(a -> touchedGuests.contains(a.guestId()));
+            if (proposal.isPending() && overlaps) {
+                String reason = "Superseded by newer disruption event " + eventId;
+                proposals.put(proposal.proposalId(),
+                        proposal.withStatus(ProposalStatus.STALE, null, reason, clock.instant()));
+                appendAudit("PROPOSAL_SUPERSEDED", eventId, proposal.proposalId(), "EVENT_PROCESSOR", "STALE",
+                        reason, Map.of("supersededEventId", String.valueOf(proposal.eventId())));
+            }
+        }
+    }
+
+    /** Hard constraints that a direct allocation must respect for guests on the wedding list. */
+    private void verifyManualAssignmentUnsafe(AllocateSeatsRequest request, Cab cab) {
+        Guest guest = guests.get(request.guestId());
+        if (guest != null) {
+            if (cabOfGuestUnsafe(guest.guestId()) != null) {
+                throw new BookingException("GUEST_ALREADY_ALLOCATED", 409,
+                        "Guest " + guest.guestId() + " already has a cab; release that allocation first");
+            }
+            for (Guest other : guests.values()) {
+                boolean linked = other.guestId().equals(guest.guardianId())
+                        || guest.guestId().equals(other.guardianId());
+                String otherCab = linked ? cabOfGuestUnsafe(other.guestId()) : null;
+                if (otherCab != null && !otherCab.equals(cab.cabId())) {
+                    throw new BookingException("GUARDIAN_CHILD_SEPARATION", 409,
+                            "Guest " + guest.guestId() + " must travel in " + otherCab + " with " + other.guestId());
+                }
+            }
+        }
+        Set<String> activeCabs = new HashSet<>(Set.of(cab.cabId()));
+        allocations.values().forEach(a -> activeCabs.add(a.cabId()));
+        double cost = activeCabs.stream().map(cabs::get).filter(Objects::nonNull).mapToDouble(Cab::estimatedCost).sum();
+        if (cost > hostBudget) {
+            throw new BookingException("BUDGET_EXCEEDED", 409,
+                    "Using " + cab.cabId() + " raises fleet cost to " + cost + ", above budget " + hostBudget);
+        }
+    }
+
+    private String cabOfGuestUnsafe(String guestId) {
+        return allocations.values().stream().filter(a -> a.guestId().equals(guestId))
+                .map(Allocation::cabId).findFirst().orElse(null);
+    }
+
     private void verifyHostAuthorization(HostDecisionRequest decision) {
         if (decision == null || decision.hostActor() == null || decision.hostActor().isBlank()) {
             throw new BookingException("UNAUTHORIZED_HOST", 401, "Host actor identity is required");
         }
         if (requiredHostToken != null && !requiredHostToken.isBlank()) {
-            if (!requiredHostToken.equals(decision.authToken())) {
+            String presented = decision.authToken() != null ? decision.authToken() : "";
+            if (!MessageDigest.isEqual(requiredHostToken.getBytes(StandardCharsets.UTF_8),
+                    presented.getBytes(StandardCharsets.UTF_8))) {
                 appendAudit("HOST_AUTH_FAILED", null, null, decision.hostActor(), "DENIED",
                         "Unauthorized host approval/rejection attempt by " + decision.hostActor(), Map.of());
                 throw new BookingException("UNAUTHORIZED_HOST", 403, "Invalid host authorization token");
@@ -572,7 +882,8 @@ public class LocalTransactionalBookingRepository implements BookingRepository {
             if (guest.child() && guest.guardianId() != null) {
                 String childCab = guestCabMap.get(guest.guestId());
                 String guardianCab = guestCabMap.get(guest.guardianId());
-                if (childCab == null || guardianCab == null || !childCab.equals(guardianCab)) {
+                // Both unassigned (e.g. released together by hand) is not a separation
+                if (!Objects.equals(childCab, guardianCab)) {
                     failGuardrail(proposal, "Guardian-child separation violated: child " + guest.name()
                             + " (" + guest.guestId() + ") in " + childCab
                             + " separated from guardian " + guest.guardianId() + " in " + guardianCab);
@@ -635,8 +946,11 @@ public class LocalTransactionalBookingRepository implements BookingRepository {
 
     private void appendAudit(String eventType, String eventId, String proposalId, String actor,
                              String outcome, String message, Map<String, Object> details) {
-        String id = "AUD-" + String.format("%04d", auditEvents.size() + 1);
-        auditEvents.add(new AuditEvent(id, Instant.now(), eventType, eventId, proposalId, stateVersion,
+        String id = "AUD-" + UUID.randomUUID().toString().substring(0, 12).toUpperCase();
+        if (logAudits) {
+            StructuredLog.info(eventType, eventId, proposalId, stateVersion, outcome);
+        }
+        auditEvents.add(new AuditEvent(id, clock.instant(), eventType, eventId, proposalId, stateVersion,
                 actor, outcome, message, details));
     }
 

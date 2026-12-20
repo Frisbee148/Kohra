@@ -2,11 +2,15 @@ package com.kohra.booking;
 
 import com.kohra.booking.exception.BookingException;
 import com.kohra.booking.model.*;
-import com.kohra.booking.repository.LocalTransactionalBookingRepository;
+import com.kohra.booking.repository.BookingRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -15,15 +19,45 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-class BookingRepositoryTest {
+/** Every booking rule, run unchanged against each storage backend. */
+abstract class BookingRepositoryContract {
 
-    private static final String HOST_TOKEN = "host-secret-token";
-    private LocalTransactionalBookingRepository repo;
+    protected static final String HOST_TOKEN = "host-secret-token";
+    protected static final Duration TTL = Duration.ofMinutes(30);
+    private static final HostDecisionRequest HOST = new HostDecisionRequest("Host Sharma", HOST_TOKEN, "ok");
+
+    protected final MutableClock clock = new MutableClock();
+    protected BookingRepository repo;
+
+    abstract BookingRepository createRepository();
 
     @BeforeEach
     void setUp() {
-        repo = new LocalTransactionalBookingRepository(HOST_TOKEN);
+        repo = createRepository();
         repo.loadSampleData();
+    }
+
+    protected static final class MutableClock extends Clock {
+        private Instant now = Instant.parse("2026-12-19T06:00:00Z");
+
+        void advance(Duration by) {
+            now = now.plus(by);
+        }
+
+        @Override
+        public Instant instant() {
+            return now;
+        }
+
+        @Override
+        public ZoneId getZone() {
+            return ZoneOffset.UTC;
+        }
+
+        @Override
+        public Clock withZone(ZoneId zone) {
+            return this;
+        }
     }
 
     @Test
@@ -241,6 +275,171 @@ class BookingRepositoryTest {
                 repo.commitApprovedProposal("PROP-BAD-SPLIT", new CommitProposalRequest("commit-bad-split", 1L, "Host Sharma")));
         assertEquals("GUARDRAIL_VIOLATION", ex.getErrorCode());
         assertTrue(ex.getMessage().toLowerCase().contains("guardian"));
+    }
+
+    @Test
+    void expiredProposalCannotBeApproved() {
+        Proposal saved = repo.saveProposal(createValidReallocationProposal("PROP-OLD", 1L));
+        assertEquals(clock.instant().plus(TTL), saved.expiresAt());
+
+        clock.advance(TTL);
+
+        BookingException ex = assertThrows(BookingException.class, () -> repo.approveProposal("PROP-OLD", HOST));
+        assertEquals("PROPOSAL_EXPIRED", ex.getErrorCode());
+        assertEquals(ProposalStatus.EXPIRED, repo.getProposal("PROP-OLD").orElseThrow().status());
+    }
+
+    @Test
+    void proposalApprovedInTimeStillCannotBeCommittedAfterExpiry() {
+        repo.saveProposal(createValidReallocationProposal("PROP-LATE", 1L));
+        repo.approveProposal("PROP-LATE", HOST);
+        clock.advance(TTL.plusSeconds(1));
+
+        BookingException ex = assertThrows(BookingException.class, () ->
+                repo.commitApprovedProposal("PROP-LATE", new CommitProposalRequest("commit-late", 1L, "Host")));
+        assertEquals("PROPOSAL_EXPIRED", ex.getErrorCode());
+        assertEquals(1L, repo.getStateSnapshot().stateVersion());
+    }
+
+    @Test
+    void sweepExpiresOverdueProposalsOnceAndAuditsIt() {
+        repo.saveProposal(createValidReallocationProposal("PROP-SWEEP", 1L));
+        assertEquals(0, repo.expireOverdueProposals());
+
+        clock.advance(TTL);
+
+        assertEquals(1, repo.expireOverdueProposals());
+        assertEquals(0, repo.expireOverdueProposals());
+        assertEquals(1, auditCount("PROPOSAL_EXPIRED"));
+    }
+
+    @Test
+    void callerCannotChooseItsOwnExpiry() {
+        Proposal p = createValidReallocationProposal("PROP-FOREVER", 1L);
+        Proposal forged = new Proposal(p.proposalId(), p.eventId(), p.sourceStateVersion(), p.status(), p.trainId(),
+                p.delayMinutes(), p.revisedArrival(), p.solverStatus(), p.proposedAssignments(), p.unassignedGuestIds(),
+                p.validationResult(), p.impactAnalysis(), null, p.createdAt(), p.updatedAt(), null,
+                Instant.parse("2099-01-01T00:00:00Z"), Proposal.SCOPE_TRAIN);
+        assertEquals(clock.instant().plus(TTL), repo.saveProposal(forged).expiresAt());
+    }
+
+    @Test
+    void workflowTimeoutDoesNotOverrideAnApproval() {
+        repo.saveProposal(createValidReallocationProposal("PROP-RACE", 1L));
+        repo.approveProposal("PROP-RACE", HOST);
+        assertEquals(ProposalStatus.APPROVED, repo.expireProposal("PROP-RACE").status());
+    }
+
+    @Test
+    void retriedApproveAndCommitChangeNothingTheSecondTime() {
+        repo.saveProposal(createValidReallocationProposal("PROP-RETRY", 1L));
+        repo.approveProposal("PROP-RETRY", HOST);
+        assertEquals(ProposalStatus.APPROVED, repo.approveProposal("PROP-RETRY", HOST).status());
+        CommitProposalRequest commit = new CommitProposalRequest("commit-retry", 1L, "Host");
+        repo.commitApprovedProposal("PROP-RETRY", commit);
+
+        assertEquals(ProposalStatus.COMMITTED, repo.approveProposal("PROP-RETRY", HOST).status());
+        assertTrue(repo.commitApprovedProposal("PROP-RETRY", commit).idempotentReplay());
+        assertEquals(2L, repo.getStateSnapshot().stateVersion());
+        assertEquals(1, auditCount("PROPOSAL_COMMITTED"));
+    }
+
+    @Test
+    void retriedApprovalStillRequiresTheHostToken() {
+        repo.saveProposal(createValidReallocationProposal("PROP-RETRY-AUTH", 1L));
+        repo.approveProposal("PROP-RETRY-AUTH", HOST);
+        BookingException ex = assertThrows(BookingException.class, () ->
+                repo.approveProposal("PROP-RETRY-AUTH", new HostDecisionRequest("Bot", "guess", null)));
+        assertEquals("UNAUTHORIZED_HOST", ex.getErrorCode());
+    }
+
+    @Test
+    void existingProposalCannotBeOverwritten() {
+        repo.saveProposal(createValidReallocationProposal("PROP-ONCE", 1L));
+        repo.approveProposal("PROP-ONCE", HOST);
+        BookingException ex = assertThrows(BookingException.class, () ->
+                repo.saveProposal(createValidReallocationProposal("PROP-ONCE", 1L)));
+        assertEquals("PROPOSAL_ALREADY_EXISTS", ex.getErrorCode());
+    }
+
+    @Test
+    void guestScopedEventLeavesTrainScheduleAndOtherGuestsAlone() {
+        repo.ingestDisruptionEvent(new DisruptionEventRequest("EVT-G1", "TR-12002", 270, "13:00", "missed train",
+                clock.instant(), List.of("G-01", "G-02", "G-03")));
+
+        assertEquals(0, repo.getTrain("TR-12002").orElseThrow().delayMinutes());
+        Map<String, String> arrivals = new java.util.HashMap<>();
+        repo.getGuestsByTrain("TR-12002").forEach(g -> arrivals.put(g.guestId(), g.revisedArrival()));
+        assertEquals("13:00", arrivals.get("G-01"));
+        assertNull(arrivals.get("G-04"));
+    }
+
+    @Test
+    void guestScopedEventRejectsGuestsFromAnotherTrain() {
+        BookingException ex = assertThrows(BookingException.class, () -> repo.ingestDisruptionEvent(
+                new DisruptionEventRequest("EVT-G2", "TR-12002", 60, "09:30", "x", clock.instant(), List.of("G-09"))));
+        assertEquals("GUEST_NOT_ON_TRAIN", ex.getErrorCode());
+    }
+
+    @Test
+    void newerAlertForTheSameGuestsSupersedesPendingProposal() {
+        repo.saveProposal(createValidReallocationProposal("PROP-11H", 1L));
+        repo.ingestDisruptionEvent(new DisruptionEventRequest("EVT-OTHER", "TR-12302", 30, "10:30", "x", clock.instant()));
+        assertEquals(ProposalStatus.AWAITING_APPROVAL, repo.getProposal("PROP-11H").orElseThrow().status());
+
+        repo.ingestDisruptionEvent(new DisruptionEventRequest("EVT-NEWER", "TR-12002", 270, "13:00", "x", clock.instant()));
+        assertEquals(ProposalStatus.STALE, repo.getProposal("PROP-11H").orElseThrow().status());
+    }
+
+    @Test
+    void manualAllocationRespectsExistingCabGuardianAndReleaseFlow() {
+        assertErrorCode("GUEST_ALREADY_ALLOCATED", "G-04", "CAB-03");
+
+        String childAllocation = repo.getAllocationsForGuests(List.of("G-03")).getFirst().allocationId();
+        repo.releaseAllocation(childAllocation);
+        assertErrorCode("GUARDIAN_CHILD_SEPARATION", "G-03", "CAB-02");
+
+        Allocation back = repo.allocateSeats(new AllocateSeatsRequest("back", "G-03", "CAB-01", "08:45", 1));
+        assertEquals(back, repo.allocateSeats(new AllocateSeatsRequest("back", "G-03", "CAB-01", "08:45", 1)));
+        assertEquals(3L, repo.getStateSnapshot().stateVersion());
+    }
+
+    private void assertErrorCode(String code, String guestId, String cabId) {
+        BookingException ex = assertThrows(BookingException.class, () ->
+                repo.allocateSeats(new AllocateSeatsRequest(null, guestId, cabId, "09:45", 1)));
+        assertEquals(code, ex.getErrorCode());
+    }
+
+    @Test
+    void disruptionSessionKeepsCreationTimeAcrossUpdates() {
+        Instant created = clock.instant();
+        repo.saveDisruptionSession(session("NEEDS_CLARIFICATION", List.of()));
+        clock.advance(Duration.ofMinutes(2));
+        repo.saveDisruptionSession(session("PROCESSING", List.of("90 minutes")));
+
+        DisruptionSession stored = repo.getDisruptionSession("EVT-S").orElseThrow();
+        assertEquals(created, stored.createdAt());
+        assertEquals(clock.instant(), stored.updatedAt());
+        assertEquals(List.of("90 minutes"), stored.clarificationReplies());
+        assertEquals(1, repo.listDisruptionSessions().size());
+    }
+
+    @Test
+    void taskTokenIsStoredPerProposal() {
+        repo.saveProposal(createValidReallocationProposal("PROP-TOKEN", 1L));
+        assertTrue(repo.getTaskToken("PROP-TOKEN").isEmpty());
+        repo.saveTaskToken("PROP-TOKEN", "token-abc");
+        assertEquals("token-abc", repo.getTaskToken("PROP-TOKEN").orElseThrow());
+        assertThrows(BookingException.class, () -> repo.saveTaskToken("PROP-MISSING", "t"));
+    }
+
+    private long auditCount(String eventType) {
+        return repo.listAuditEvents().stream().filter(e -> eventType.equals(e.eventType())).count();
+    }
+
+    private static DisruptionSession session(String status, List<String> replies) {
+        return new DisruptionSession("EVT-S", status, "Howrah Rajdhani is late", replies, List.of("How late?"),
+                Map.of("train_id", "TR-12302"), null, null, null, null, null);
     }
 
     private Proposal createValidReallocationProposal(String proposalId, long sourceVersion) {

@@ -1,0 +1,430 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Kohra - wedding transport replanning. API Gateway -> agent API -> SQS FIFO -> agent worker -> Step Functions
+  approval -> Java booking service -> DynamoDB. Pay-per-request throughout; nothing runs while idle.
+
+# Deploy with scripts/deploy.sh
+
+Parameters:
+  AlertEmail:
+    Type: String
+    Default: ""
+    Description: Receives budget alerts and operational alarms (confirm the SNS subscription email). Empty for none.
+    AllowedPattern: "([^@ ]+@[^@ ]+)?"
+  MonthlyBudgetUsd:
+    Type: Number
+    Default: 10
+  LlmProvider:
+    Type: String
+    Default: bedrock
+    AllowedValues: [bedrock, local]
+  BedrockModelId:
+    Type: String
+    Default: apac.amazon.nova-micro-v1:0
+    Description: Inference profile ID. Asia Pacific regions need the apac. prefix, US regions us.
+  DemoEndpoints:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Enables sample-data reset and the reliability demos for anyone holding the API token
+
+Conditions:
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, ""]]
+
+Globals:
+  Function:
+    Tracing: Active
+    Environment:
+      Variables:
+        KOHRA_ENV: production
+        KOHRA_HOST_TOKEN: !Sub "{{resolve:secretsmanager:${HostTokenSecret}}}"
+        KOHRA_SERVICE_TOKEN: !Sub "{{resolve:secretsmanager:${ServiceTokenSecret}}}"
+
+Resources:
+  # ---------------------------------------------------------------- secrets
+  HostTokenSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: Kohra host approval token
+      GenerateSecretString: { PasswordLength: 32, ExcludePunctuation: true }
+  ApiTokenSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: Kohra dashboard access token
+      GenerateSecretString: { PasswordLength: 32, ExcludePunctuation: true }
+  ServiceTokenSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: Kohra agent-to-booking service token
+      GenerateSecretString: { PasswordLength: 48, ExcludePunctuation: true }
+
+  # ---------------------------------------------------------------- storage and messaging
+  BookingTable:
+    Type: AWS::DynamoDB::Table
+    UpdateReplacePolicy: Retain
+    DeletionPolicy: Delete
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: pk, AttributeType: S }
+        - { AttributeName: sk, AttributeType: S }
+      KeySchema:
+        - { AttributeName: pk, KeyType: HASH }
+        - { AttributeName: sk, KeyType: RANGE }
+      SSESpecification: { SSEEnabled: true }
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+
+  DisruptionQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      FifoQueue: true
+      SqsManagedSseEnabled: true
+      VisibilityTimeout: 270 # six times the worker timeout, as AWS recommends
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt DisruptionDeadLetterQueue.Arn
+        maxReceiveCount: 3
+  DisruptionDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      FifoQueue: true
+      SqsManagedSseEnabled: true
+      MessageRetentionPeriod: 1209600
+
+  # ---------------------------------------------------------------- functions
+  # No URL and no API route: only the agent functions' IAM roles can invoke the authoritative writer.
+  BookingFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      LoggingConfig: { LogGroup: !Ref BookingFunctionLogGroup }
+      CodeUri: ../booking-service
+      Handler: com.kohra.booking.lambda.BookingLambdaHandler::handleRequest
+      Runtime: java21
+      MemorySize: 1024
+      Timeout: 29
+      AutoPublishAlias: live
+      SnapStart: { ApplyOn: PublishedVersions }
+      Environment:
+        Variables:
+          STORAGE_BACKEND: dynamodb
+          DYNAMODB_TABLE: !Ref BookingTable
+          PROPOSAL_TTL_SECONDS: "1800"
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !Ref BookingTable }
+
+  AgentApiFunction:
+    Type: AWS::Serverless::Function
+    Metadata: &AgentImage
+      DockerContext: ..
+      Dockerfile: agent-service/Dockerfile.lambda
+      DockerTag: latest
+    Properties:
+      LoggingConfig: { LogGroup: !Ref AgentApiFunctionLogGroup }
+      PackageType: Image
+      ImageConfig: { Command: [kohra_agent.lambda_handlers.api_handler] }
+      MemorySize: 1024
+      Timeout: 29
+      Environment:
+        Variables:
+          KOHRA_API_TOKEN: !Sub "{{resolve:secretsmanager:${ApiTokenSecret}}}"
+          KOHRA_DEMO_ENDPOINTS: !Ref DemoEndpoints
+          BOOKING_FUNCTION_NAME: !Ref BookingFunction.Alias
+          DISRUPTION_QUEUE_URL: !Ref DisruptionQueue
+          APPROVAL_STATE_MACHINE_ARN: !Ref ApprovalStateMachine
+          VERIFIED_PERMISSIONS_POLICY_STORE_ID: !Ref PolicyStore
+      Policies:
+        - Statement:
+            - { Effect: Allow, Action: "lambda:InvokeFunction", Resource: !Ref BookingFunction.Alias }
+            - { Effect: Allow, Action: "sqs:SendMessage", Resource: !GetAtt DisruptionQueue.Arn }
+            - { Effect: Allow, Action: "verifiedpermissions:IsAuthorized", Resource: !GetAtt PolicyStore.Arn }
+            - Effect: Allow
+              Action: ["states:SendTaskSuccess", "states:SendTaskFailure"]
+              Resource: !Ref ApprovalStateMachine
+      Events:
+        Api:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi } # no path: the $default route, which also covers "/"
+
+  AgentWorkerFunction:
+    Type: AWS::Serverless::Function
+    Metadata: *AgentImage
+    Properties:
+      LoggingConfig: { LogGroup: !Ref AgentWorkerFunctionLogGroup }
+      PackageType: Image
+      ImageConfig: { Command: [kohra_agent.lambda_handlers.queue_handler] }
+      MemorySize: 1769 # one full vCPU, which the solver can use
+      Timeout: 45
+      Environment:
+        Variables:
+          KOHRA_API_TOKEN: !Sub "{{resolve:secretsmanager:${ApiTokenSecret}}}"
+          LLM_PROVIDER: !Ref LlmProvider
+          BEDROCK_MODEL_ID: !Ref BedrockModelId
+          AGENT_MAX_TURNS: "8"
+          AGENT_MAX_TOOL_CALLS: "12"
+          BOOKING_FUNCTION_NAME: !Ref BookingFunction.Alias
+          APPROVAL_STATE_MACHINE_ARN: !Ref ApprovalStateMachine
+          VERIFIED_PERMISSIONS_POLICY_STORE_ID: !Ref PolicyStore
+      Policies:
+        - Statement:
+            - { Effect: Allow, Action: "lambda:InvokeFunction", Resource: !Ref BookingFunction.Alias }
+            - { Effect: Allow, Action: "verifiedpermissions:IsAuthorized", Resource: !GetAtt PolicyStore.Arn }
+            - { Effect: Allow, Action: "states:StartExecution", Resource: !Ref ApprovalStateMachine }
+            - Effect: Allow
+              Action: "bedrock:InvokeModel"
+              Resource: # a profile routes to the model in several regions, and both are checked
+                - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${BedrockModelId}"
+                - !Sub "arn:${AWS::Partition}:bedrock:*::foundation-model/amazon.nova-*"
+      Events:
+        Disruptions:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt DisruptionQueue.Arn
+            BatchSize: 5
+            FunctionResponseTypes: [ReportBatchItemFailures]
+
+  WorkflowFunction:
+    Type: AWS::Serverless::Function
+    Metadata: *AgentImage
+    Properties:
+      LoggingConfig: { LogGroup: !Ref WorkflowFunctionLogGroup }
+      PackageType: Image
+      ImageConfig: { Command: [kohra_agent.lambda_handlers.workflow_handler] }
+      MemorySize: 512
+      Timeout: 29
+      Environment:
+        Variables:
+          KOHRA_API_TOKEN: !Sub "{{resolve:secretsmanager:${ApiTokenSecret}}}"
+          BOOKING_FUNCTION_NAME: !Ref BookingFunction.Alias
+          VERIFIED_PERMISSIONS_POLICY_STORE_ID: !Ref PolicyStore
+      Policies:
+        - Statement:
+            - { Effect: Allow, Action: "lambda:InvokeFunction", Resource: !Ref BookingFunction.Alias }
+            - { Effect: Allow, Action: "verifiedpermissions:IsAuthorized", Resource: !GetAtt PolicyStore.Arn }
+            # Built from the name: referencing the state machine here would be a circular dependency
+            - Effect: Allow
+              Action: "states:SendTaskFailure"
+              Resource: !Sub "arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:${AWS::StackName}-approval"
+
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      DefaultRouteSettings: { ThrottlingRateLimit: 20, ThrottlingBurstLimit: 40 }
+
+  ApprovalStateMachine:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Name: !Sub "${AWS::StackName}-approval"
+      DefinitionUri: step-functions-approval.asl.json
+      DefinitionSubstitutions: { WorkflowFunctionArn: !GetAtt WorkflowFunction.Arn }
+      Policies:
+        - LambdaInvokePolicy: { FunctionName: !Ref WorkflowFunction }
+
+  # ---------------------------------------------------------------- authorization
+  # Statements mirror agent-service/src/kohra_agent/policies/kohra.cedar (checked by tests/test_infra.py)
+  PolicyStore:
+    Type: AWS::VerifiedPermissions::PolicyStore
+    Properties:
+      ValidationSettings: { Mode: STRICT }
+      Schema:
+        CedarJson: >-
+          {"Kohra": {"entityTypes": {"Host": {}, "Coordinator": {}, "Agent": {}, "Workflow": {}, "Wedding": {}, "Proposal": {"memberOfTypes": ["Wedding"], "shape": {"type": "Record", "attributes": {"status": {"type": "String"}}}}}, "actions": {"view": {"appliesTo": {"principalTypes": ["Host", "Coordinator", "Agent", "Workflow"], "resourceTypes": ["Wedding"]}}, "submitDisruption": {"appliesTo": {"principalTypes": ["Host", "Coordinator", "Agent", "Workflow"], "resourceTypes": ["Wedding"]}}, "manageDemo": {"appliesTo": {"principalTypes": ["Host", "Coordinator", "Agent", "Workflow"], "resourceTypes": ["Wedding"]}}, "manageBookings": {"appliesTo": {"principalTypes": ["Host", "Coordinator", "Agent", "Workflow"], "resourceTypes": ["Wedding"]}}, "requestApproval": {"appliesTo": {"principalTypes": ["Host", "Coordinator", "Agent", "Workflow"], "resourceTypes": ["Proposal"]}}, "approve": {"appliesTo": {"principalTypes": ["Host", "Coordinator", "Agent", "Workflow"], "resourceTypes": ["Proposal"]}}, "reject": {"appliesTo": {"principalTypes": ["Host", "Coordinator", "Agent", "Workflow"], "resourceTypes": ["Proposal"]}}, "commit": {"appliesTo": {"principalTypes": ["Host", "Coordinator", "Agent", "Workflow"], "resourceTypes": ["Proposal"]}}}}}
+
+  HostDecidesPolicy:
+    Type: AWS::VerifiedPermissions::Policy
+    Properties:
+      PolicyStoreId: !Ref PolicyStore
+      Definition:
+        Static:
+          Description: host-decides
+          Statement: |
+            permit (
+              principal is Kohra::Host,
+              action in [Kohra::Action::"approve", Kohra::Action::"reject", Kohra::Action::"commit", Kohra::Action::"manageBookings"],
+              resource
+            );
+
+  PeopleOperateDashboardPolicy:
+    Type: AWS::VerifiedPermissions::Policy
+    Properties:
+      PolicyStoreId: !Ref PolicyStore
+      Definition:
+        Static:
+          Description: people-operate-dashboard
+          Statement: |
+            permit (
+              principal,
+              action in [Kohra::Action::"view", Kohra::Action::"submitDisruption", Kohra::Action::"manageDemo"],
+              resource
+            )
+            when { principal is Kohra::Host || principal is Kohra::Coordinator };
+
+  AgentProposesPolicy:
+    Type: AWS::VerifiedPermissions::Policy
+    Properties:
+      PolicyStoreId: !Ref PolicyStore
+      Definition:
+        Static:
+          Description: agent-proposes
+          Statement: |
+            permit (
+              principal is Kohra::Agent,
+              action in [Kohra::Action::"view", Kohra::Action::"requestApproval"],
+              resource
+            );
+
+  WorkflowCommitsApprovedPolicy:
+    Type: AWS::VerifiedPermissions::Policy
+    Properties:
+      PolicyStoreId: !Ref PolicyStore
+      Definition:
+        Static:
+          Description: workflow-commits-approved
+          Statement: |
+            permit (
+              principal is Kohra::Workflow,
+              action == Kohra::Action::"commit",
+              resource is Kohra::Proposal
+            )
+            when { resource.status == "APPROVED" };
+
+  AgentNeverDecidesPolicy:
+    Type: AWS::VerifiedPermissions::Policy
+    Properties:
+      PolicyStoreId: !Ref PolicyStore
+      Definition:
+        Static:
+          Description: agent-never-decides
+          Statement: |
+            forbid (
+              principal is Kohra::Agent,
+              action in [Kohra::Action::"approve", Kohra::Action::"reject", Kohra::Action::"commit", Kohra::Action::"manageBookings"],
+              resource
+            );
+
+  # ---------------------------------------------------------------- observability and cost
+  # Own names, not /aws/lambda/*: SnapStart runs the function during deployment, which would create the
+  # default group before CloudFormation can and fail the stack.
+  BookingFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/kohra/${AWS::StackName}/booking"
+      RetentionInDays: 14
+  AgentApiFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/kohra/${AWS::StackName}/agent-api"
+      RetentionInDays: 14
+  AgentWorkerFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/kohra/${AWS::StackName}/agent-worker"
+      RetentionInDays: 14
+  WorkflowFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/kohra/${AWS::StackName}/workflow"
+      RetentionInDays: 14
+
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      Subscription: !If
+        - HasAlertEmail
+        - - { Protocol: email, Endpoint: !Ref AlertEmail }
+        - !Ref AWS::NoValue
+
+  DeadLetterAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: A disruption event failed every retry and needs a person
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions: [{ Name: QueueName, Value: !GetAtt DisruptionDeadLetterQueue.QueueName }]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+  ApprovalWorkflowFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: An approval workflow failed, so an approved plan may not be committed
+      Namespace: AWS/States
+      MetricName: ExecutionsFailed
+      Dimensions: [{ Name: StateMachineArn, Value: !Ref ApprovalStateMachine }]
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+  BookingFunctionErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: BookingFunction is failing repeatedly
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{ Name: FunctionName, Value: !Ref BookingFunction }]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 2
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+  AgentApiFunctionErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: AgentApiFunction is failing repeatedly
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{ Name: FunctionName, Value: !Ref AgentApiFunction }]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 2
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+  AgentWorkerFunctionErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: AgentWorkerFunction is failing repeatedly
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{ Name: FunctionName, Value: !Ref AgentWorkerFunction }]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 2
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  MonthlyBudget:
+    Type: AWS::Budgets::Budget
+    Condition: HasAlertEmail
+    Properties:
+      Budget:
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit: { Amount: !Ref MonthlyBudgetUsd, Unit: USD }
+      NotificationsWithSubscribers:
+        - Notification: { NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 50 }
+          Subscribers: [{ SubscriptionType: EMAIL, Address: !Ref AlertEmail }]
+        - Notification: { NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 90 }
+          Subscribers: [{ SubscriptionType: EMAIL, Address: !Ref AlertEmail }]
+        - Notification: { NotificationType: FORECASTED, ComparisonOperator: GREATER_THAN, Threshold: 100 }
+          Subscribers: [{ SubscriptionType: EMAIL, Address: !Ref AlertEmail }]
+
+Outputs:
+  DashboardUrl:
+    Description: The dashboard; its API is under /api on the same address
+    Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}"
+  HostTokenSecretArn:
+    Value: !Ref HostTokenSecret
+  ApiTokenSecretArn:
+    Value: !Ref ApiTokenSecret

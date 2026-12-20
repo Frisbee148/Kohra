@@ -1,8 +1,8 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { App } from './App';
-import type { KohraApiClient } from './api';
+import { UnauthenticatedError, type KohraApiClient } from './api';
 import type { AuditEvent, BookingStateSnapshot, Proposal } from './types';
 
 function makeSnapshot(overrides: Partial<BookingStateSnapshot> = {}): BookingStateSnapshot {
@@ -137,6 +137,15 @@ function makeMockApi(overrides: Partial<KohraApiClient> = {}): KohraApiClient {
       cabOccupiedSeats: 4,
       stateVersion: 2,
     }),
+    getDisruption: vi.fn().mockRejectedValue(new Error('not expected')),
+    listOpenClarifications: vi.fn().mockResolvedValue([]),
+    allocateSeat: vi.fn().mockResolvedValue({}),
+    releaseAllocation: vi.fn().mockResolvedValue(undefined),
+    simulateStateChange: vi.fn().mockResolvedValue({
+      previousStateVersion: 1,
+      stateVersion: 3,
+      staleProposalIds: ['PROP-DEMO1'],
+    }),
     ...overrides,
   };
 }
@@ -204,7 +213,8 @@ describe('Kohra Coordinator Dashboard', () => {
     });
     render(<App api={api} />);
 
-    expect(await screen.findByText(/PROP-DEMO1/i)).toBeInTheDocument();
+    // Once in the review panel, once in the history list
+    expect(await screen.findAllByText(/PROP-DEMO1/i)).toHaveLength(2);
     await user.click(screen.getByRole('button', { name: /reject proposal/i }));
     await waitFor(() => {
       expect(api.rejectProposal).toHaveBeenCalledWith(
@@ -215,5 +225,144 @@ describe('Kohra Coordinator Dashboard', () => {
 
     await user.click(screen.getByRole('button', { name: /run 2x2-seat concurrency race/i }));
     expect(await screen.findByText(/CAPACITY_EXCEEDED/i)).toBeInTheDocument();
+  });
+
+  it('sends the chosen priorities with a disruption, from a preset or a slider', async () => {
+    const user = userEvent.setup();
+    const api = makeMockApi();
+    render(<App api={api} />);
+    await user.type(await screen.findByLabelText(/disruption message/i), 'Bhopal Shatabdi delayed 2 hours');
+
+    await user.click(screen.getByRole('button', { name: 'Minimize Cost' }));
+    await user.click(screen.getByRole('button', { name: /analyze & replan/i }));
+    expect(api.submitDisruption).toHaveBeenLastCalledWith({
+      message: 'Bhopal Shatabdi delayed 2 hours',
+      weights: { alpha_cost: 20, beta_waiting_time: 10, gamma_reassignment: 200, delta_inconvenience: 50 },
+    });
+
+    fireEvent.change(screen.getByLabelText('Waiting time weight'), { target: { value: '250' } });
+    expect(screen.getByRole('button', { name: 'Minimize Cost' })).toHaveAttribute('aria-pressed', 'false');
+    await user.click(screen.getByRole('button', { name: /analyze & replan/i }));
+    expect(api.submitDisruption).toHaveBeenLastCalledWith(
+      expect.objectContaining({ weights: expect.objectContaining({ alpha_cost: 20, beta_waiting_time: 250 }) }),
+    );
+  });
+
+  it('restores an unanswered clarification after a reload and continues it by event ID', async () => {
+    const user = userEvent.setup();
+    const api = makeMockApi({
+      listOpenClarifications: vi
+        .fn()
+        .mockResolvedValue([{ eventId: 'EVT-OPEN', status: 'NEEDS_CLARIFICATION', originalMessage: 'Train late' }]),
+      getDisruption: vi.fn().mockResolvedValue({
+        eventId: 'EVT-OPEN',
+        status: 'NEEDS_CLARIFICATION',
+        originalMessage: 'Train late',
+        clarificationQuestions: ['Which train is affected?'],
+        proposal: null,
+      }),
+    });
+    render(<App api={api} />);
+
+    expect(await screen.findByText('Which train is affected?')).toBeInTheDocument();
+    expect(screen.getByLabelText(/disruption message/i)).toHaveValue('Train late');
+    await user.type(screen.getByLabelText(/clarification reply/i), 'Bhopal Shatabdi');
+    await user.click(screen.getByRole('button', { name: /submit clarification/i }));
+    expect(api.submitDisruption).toHaveBeenCalledWith({ eventId: 'EVT-OPEN', clarificationReply: 'Bhopal Shatabdi' });
+  });
+
+  it('follows a queued event until the worker has a proposal', async () => {
+    const user = userEvent.setup();
+    const api = makeMockApi({
+      submitDisruption: vi.fn().mockResolvedValue({ eventId: 'EVT-Q', status: 'QUEUED', proposal: null }),
+      getDisruption: vi
+        .fn()
+        .mockResolvedValueOnce({ eventId: 'EVT-Q', status: 'PROCESSING' })
+        .mockResolvedValueOnce({ eventId: 'EVT-Q', status: 'AWAITING_APPROVAL', proposal: sampleProposal }),
+    });
+    render(<App api={api} queuePollMs={1} />);
+    await user.type(await screen.findByLabelText(/disruption message/i), 'Bhopal Shatabdi delayed 2 hours');
+    await user.click(screen.getByRole('button', { name: /analyze & replan/i }));
+
+    expect(await screen.findByText(/PROPOSED — NOT YET COMMITTED/i)).toBeInTheDocument();
+    expect(api.getDisruption).toHaveBeenCalledTimes(2);
+  });
+
+  it('lists, filters and compares earlier proposals', async () => {
+    const user = userEvent.setup();
+    const rejected: Proposal = {
+      ...sampleProposal,
+      proposalId: 'PROP-OLD',
+      status: 'REJECTED',
+      proposedAssignments: [{ guestId: 'G-01', cabId: 'CAB-01', pickupTime: '09:45', seats: 1 }],
+    };
+    const api = makeMockApi({
+      getState: vi.fn().mockResolvedValue(makeSnapshot({ proposals: [rejected, sampleProposal] })),
+    });
+    render(<App api={api} />);
+
+    await user.click(await screen.findByLabelText('Compare PROP-OLD'));
+    await user.click(screen.getByLabelText('Compare PROP-DEMO1'));
+    const comparison = screen.getByRole('table', { name: /comparison of two proposals/i });
+    expect(within(comparison).getByText('CAB-01 · 09:45')).toBeInTheDocument();
+    expect(within(comparison).getAllByText('CAB-03 · 11:15')).toHaveLength(2);
+
+    await user.selectOptions(screen.getByLabelText('Status'), 'REJECTED');
+    expect(screen.queryByLabelText('Compare PROP-DEMO1')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'View' }));
+    expect(screen.getByText('REJECTED BY HOST')).toBeInTheDocument();
+  });
+
+  it('makes a waiting proposal stale in one click', async () => {
+    const user = userEvent.setup();
+    const api = makeMockApi({
+      getState: vi
+        .fn()
+        .mockResolvedValueOnce(makeSnapshot({ proposals: [sampleProposal] }))
+        .mockResolvedValue(makeSnapshot({ proposals: [sampleProposal], stateVersion: 3 })),
+    });
+    render(<App api={api} />);
+
+    await user.click(await screen.findByRole('button', { name: /make proposal stale/i }));
+    expect(await screen.findByText(/STALE — NO LONGER MATCHES/i)).toBeInTheDocument();
+    expect(screen.getByText(/v1 to v3\. Now stale: PROP-DEMO1/i)).toBeInTheDocument();
+  });
+
+  it('releases a guest and assigns them to another cab with host credentials', async () => {
+    const user = userEvent.setup();
+    const initial = makeSnapshot();
+    const released = makeSnapshot({ allocations: [initial.allocations[1]] });
+    const api = makeMockApi({
+      getState: vi.fn().mockResolvedValueOnce(initial).mockResolvedValue(released),
+      allocateSeat: vi.fn().mockRejectedValue(new Error('Guest G-01 must travel in CAB-01 with G-03')),
+    });
+    render(<App api={api} />);
+
+    await user.clear(await screen.findByLabelText('Host Auth Token'));
+    await user.type(screen.getByLabelText('Host Auth Token'), 'secret');
+    await user.click(screen.getByRole('button', { name: 'Release Rajesh Sharma from CAB-01' }));
+    expect(api.releaseAllocation).toHaveBeenCalledWith('ALLOC-01', expect.objectContaining({ authToken: 'secret' }));
+
+    await user.selectOptions(await screen.findByLabelText('Guest to assign to CAB-03'), 'Rajesh Sharma');
+    fireEvent.change(screen.getByLabelText('Pickup time for CAB-03'), { target: { value: '11:15' } });
+    const card = screen.getByLabelText('Guest to assign to CAB-03').closest('form')!;
+    await user.click(within(card).getByRole('button', { name: 'Assign' }));
+    expect(api.allocateSeat).toHaveBeenCalledWith(
+      expect.objectContaining({ guestId: 'G-01', cabId: 'CAB-03', pickupTime: '11:15', authToken: 'secret' }),
+    );
+    expect(await screen.findByText(/must travel in CAB-01 with G-03/)).toBeInTheDocument();
+  });
+
+  it('asks for an access token when the deployment requires one', async () => {
+    const user = userEvent.setup();
+    const api = makeMockApi({
+      getState: vi.fn().mockRejectedValueOnce(new UnauthenticatedError('token')).mockResolvedValue(makeSnapshot()),
+    });
+    render(<App api={api} />);
+    await user.type(await screen.findByLabelText(/dashboard access token/i), 'abc');
+    await user.click(screen.getByRole('button', { name: /continue/i }));
+    expect(await screen.findByText(/Innova Crysta/i)).toBeInTheDocument();
+    expect(sessionStorage.getItem('kohra.accessToken')).toBe('abc');
+    sessionStorage.clear();
   });
 });

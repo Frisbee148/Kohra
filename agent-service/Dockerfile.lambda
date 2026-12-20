@@ -1,0 +1,19 @@
+# One image for the API, worker and workflow functions; infra/template.yaml picks the handler.
+# An image is needed because OR-Tools with its dependencies exceeds the 250 MB zip limit.
+# Build context is the repository root, because the API function also serves the dashboard.
+FROM public.ecr.aws/docker/library/node:22-alpine AS dashboard
+WORKDIR /build
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci
+COPY frontend/ ./
+RUN npm run build
+
+FROM public.ecr.aws/lambda/python:3.13
+COPY --from=ghcr.io/astral-sh/uv:0.8 /uv /bin/uv
+COPY agent-service/pyproject.toml agent-service/uv.lock /tmp/lock/
+RUN cd /tmp/lock && uv export --frozen --no-dev --no-emit-project -o requirements.txt \
+    && uv pip install --system --no-cache --target "${LAMBDA_TASK_ROOT}" -r requirements.txt
+COPY agent-service/src/kohra_agent "${LAMBDA_TASK_ROOT}/kohra_agent"
+COPY --from=dashboard /build/dist "${LAMBDA_TASK_ROOT}/dashboard"
+ENV KOHRA_STATIC_DIR=/var/task/dashboard
+CMD ["kohra_agent.lambda_handlers.api_handler"]

@@ -1,18 +1,14 @@
 import { useState } from 'react';
 import { CheckCircle2, XCircle, ArrowRight, ShieldCheck, AlertOctagon } from 'lucide-react';
+import { displayStatus, formatMetric, isStale, statusClasses } from '../proposalStatus';
 import type { Proposal } from '../types';
 
 interface Props {
   proposal: Proposal;
   currentStateVersion: number;
   busy: boolean;
-  onApproveAndCommit: (proposalId: string, hostActor: string, authToken: string) => Promise<void>;
-  onReject: (proposalId: string, hostActor: string, authToken: string, reason: string) => Promise<void>;
-}
-
-function formatMetric(val: number | 'unavailable', prefix = '', suffix = '') {
-  if (val === 'unavailable') return 'Unavailable';
-  return `${prefix}${val.toLocaleString('en-IN')}${suffix}`;
+  onApproveAndCommit: (proposal: Proposal) => Promise<void>;
+  onReject: (proposalId: string, reason: string) => Promise<void>;
 }
 
 export function ProposalReview({
@@ -22,24 +18,21 @@ export function ProposalReview({
   onApproveAndCommit,
   onReject,
 }: Props) {
-  const [hostActor, setHostActor] = useState('Rajiv Sharma (Host)');
-  const [authToken, setAuthToken] = useState('kohra-host-approve');
   const [rejectReason, setRejectReason] = useState('Coordinator declined proposed change');
 
-  const isStale = proposal.sourceStateVersion !== currentStateVersion && proposal.status === 'AWAITING_APPROVAL';
+  const stale = isStale(proposal, currentStateVersion);
   const canAct = proposal.status === 'AWAITING_APPROVAL' && proposal.validationResult?.valid;
   const impact = proposal.impactAnalysis;
 
-  const statusBadge =
-    proposal.status === 'COMMITTED'
-      ? { text: 'COMMITTED TO BOOKING SERVICE', cls: 'bg-emerald-100 text-emerald-900 border-emerald-300' }
-      : proposal.status === 'REJECTED'
-        ? { text: 'REJECTED BY HOST', cls: 'bg-stone-200 text-stone-700 border-stone-300' }
-        : proposal.status === 'FAILED' || proposal.solverStatus === 'INFEASIBLE'
-          ? { text: `FAILED / ${proposal.solverStatus}`, cls: 'bg-rose-100 text-rose-900 border-rose-300' }
-          : isStale
-            ? { text: 'STALE — STATE VERSION CHANGED', cls: 'bg-amber-200 text-amber-950 border-amber-400' }
-            : { text: 'PROPOSED — NOT YET COMMITTED', cls: 'bg-amber-100 text-amber-900 border-amber-300' };
+  const status = displayStatus(proposal, currentStateVersion);
+  const statusText: Record<string, string> = {
+    COMMITTED: 'COMMITTED TO BOOKING SERVICE',
+    REJECTED: 'REJECTED BY HOST',
+    EXPIRED: 'EXPIRED — APPROVAL WINDOW PASSED',
+    FAILED: `FAILED / ${proposal.solverStatus}`,
+    STALE: 'STALE — NO LONGER MATCHES CURRENT BOOKINGS',
+    APPROVED: 'APPROVED — COMMIT IN PROGRESS',
+  };
 
   return (
     <section className="rounded-xl border-2 border-teal-700/30 bg-white p-5 shadow-sm">
@@ -47,8 +40,8 @@ export function ProposalReview({
         <div>
           <div className="flex flex-wrap items-center gap-2">
             <span className="font-mono text-xs font-bold text-teal-800">{proposal.proposalId}</span>
-            <span className={`rounded-full border px-2.5 py-0.5 text-xs font-bold ${statusBadge.cls}`}>
-              {statusBadge.text}
+            <span className={`rounded-full border px-2.5 py-0.5 text-xs font-bold ${statusClasses(status)}`}>
+              {statusText[status] ?? 'PROPOSED — NOT YET COMMITTED'}
             </span>
             <span className="rounded-full bg-stone-100 px-2.5 py-0.5 text-xs font-semibold text-stone-700">
               Solver: {proposal.solverStatus}
@@ -61,19 +54,36 @@ export function ProposalReview({
             Disruption Impact Analysis & Proposal Comparison
           </h2>
           <p className="mt-0.5 text-xs text-stone-600">
-            Train <strong>{proposal.trainId}</strong> delayed by{' '}
-            <strong>{proposal.delayMinutes} min</strong> (Revised arrival{' '}
-            <strong>{proposal.revisedArrival}</strong>)
+            {proposal.disruptionScope === 'GUESTS' ? (
+              <>
+                {impact?.affected_guest_ids?.length} guest(s) booked on <strong>{proposal.trainId}</strong> now arrive
+                separately at <strong>{proposal.revisedArrival}</strong>; everyone else on the train is unaffected.
+              </>
+            ) : (
+              <>
+                Train <strong>{proposal.trainId}</strong> delayed by{' '}
+                <strong>{proposal.delayMinutes} min</strong> (Revised arrival{' '}
+                <strong>{proposal.revisedArrival}</strong>)
+              </>
+            )}
           </p>
+          {proposal.status === 'AWAITING_APPROVAL' && proposal.expiresAt && (
+            <p className="mt-0.5 text-xs text-stone-500">
+              Approve before {new Date(proposal.expiresAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+              , after which a new plan is needed.
+            </p>
+          )}
         </div>
       </div>
 
       {/* Explicit infeasibility / failure callout */}
-      {(proposal.failureReason || proposal.solverStatus === 'INFEASIBLE') && (
+      {proposal.failureReason && (
         <div className="mt-4 flex items-start gap-2.5 rounded-lg border border-rose-300 bg-rose-50 p-3.5 text-sm text-rose-900">
           <AlertOctagon className="mt-0.5 h-5 w-5 shrink-0 text-rose-700" />
           <div>
-            <p className="font-semibold">No Feasible Allocation Could Be Committed</p>
+            <p className="font-semibold">
+              {proposal.status === 'FAILED' ? 'No Feasible Allocation Could Be Found' : 'This Proposal Was Not Committed'}
+            </p>
             <p className="mt-0.5 text-xs">{proposal.failureReason}</p>
           </div>
         </div>
@@ -202,28 +212,13 @@ export function ProposalReview({
           <p className="text-xs font-semibold uppercase tracking-wider text-stone-600">
             Host Approval Gate (No Booking Changes Occur Until Approved)
           </p>
-          <div className="mt-3 grid gap-3 sm:grid-cols-3">
-            <div>
-              <label className="block text-[11px] font-medium text-stone-500">Host Actor</label>
+          <div className="mt-3">
+            <div className="sm:max-w-sm">
+              <label htmlFor="rejection-note" className="block text-[11px] font-medium text-stone-500">
+                Rejection Note (if rejecting)
+              </label>
               <input
-                type="text"
-                value={hostActor}
-                onChange={(e) => setHostActor(e.target.value)}
-                className="mt-1 w-full rounded-md border border-stone-300 bg-white px-2.5 py-1.5 text-xs"
-              />
-            </div>
-            <div>
-              <label className="block text-[11px] font-medium text-stone-500">Host Auth Token</label>
-              <input
-                type="password"
-                value={authToken}
-                onChange={(e) => setAuthToken(e.target.value)}
-                className="mt-1 w-full rounded-md border border-stone-300 bg-white px-2.5 py-1.5 text-xs"
-              />
-            </div>
-            <div>
-              <label className="block text-[11px] font-medium text-stone-500">Rejection Note (if rejecting)</label>
-              <input
+                id="rejection-note"
                 type="text"
                 value={rejectReason}
                 onChange={(e) => setRejectReason(e.target.value)}
@@ -236,7 +231,7 @@ export function ProposalReview({
             <button
               type="button"
               disabled={busy || !canAct}
-              onClick={() => onApproveAndCommit(proposal.proposalId, hostActor, authToken)}
+              onClick={() => onApproveAndCommit(proposal)}
               className="inline-flex items-center gap-2 rounded-lg bg-emerald-700 px-4 py-2 text-sm font-semibold text-white shadow-xs transition hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50"
             >
               <CheckCircle2 className="h-4 w-4" />
@@ -246,14 +241,14 @@ export function ProposalReview({
             <button
               type="button"
               disabled={busy}
-              onClick={() => onReject(proposal.proposalId, hostActor, authToken, rejectReason)}
+              onClick={() => onReject(proposal.proposalId, rejectReason)}
               className="inline-flex items-center gap-2 rounded-lg border border-stone-300 bg-white px-4 py-2 text-sm font-semibold text-stone-700 transition hover:bg-stone-100 disabled:opacity-50"
             >
               <XCircle className="h-4 w-4 text-rose-600" />
               Reject Proposal
             </button>
 
-            {isStale && (
+            {stale && (
               <span className="text-xs font-medium text-amber-800">
                 Warning: State version advanced to v{currentStateVersion}; committing will be rejected as STALE.
               </span>

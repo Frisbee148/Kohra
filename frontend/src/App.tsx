@@ -1,26 +1,53 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { RefreshCw, Info, AlertCircle, CheckCircle2 } from 'lucide-react';
-import { defaultApiClient, type KohraApiClient } from './api';
+import {
+  defaultApiClient,
+  setAccessToken,
+  UnauthenticatedError,
+  type DisruptionSubmission,
+  type KohraApiClient,
+} from './api';
 import type {
   AuditEvent,
   BookingStateSnapshot,
   ConcurrencyDemoResult,
   DisruptionIntakeResponse,
+  HostCredentials,
   Proposal,
 } from './types';
+import { AccessTokenPrompt } from './components/AccessTokenPrompt';
+import { HostAccess } from './components/HostAccess';
+import { ProposalHistory } from './components/ProposalHistory';
 import { DashboardStats } from './components/DashboardStats';
 import { CabFleetGrid } from './components/CabFleetGrid';
 import { DisruptionIntake } from './components/DisruptionIntake';
 import { ProposalReview } from './components/ProposalReview';
 import { AuditHistory } from './components/AuditHistory';
 
-export function App({ api = defaultApiClient }: { api?: KohraApiClient }) {
+const IN_PROGRESS = new Set(['QUEUED', 'PROCESSING']);
+const QUEUE_POLL_ATTEMPTS = 60;
+
+const INITIAL_HOST: HostCredentials = {
+  hostActor: 'Rajiv Sharma (Host)',
+  // The shared development token is prefilled only by the dev server, never in a production build
+  authToken: import.meta.env.DEV ? 'kohra-host-approve' : '',
+};
+
+interface AppProps {
+  api?: KohraApiClient;
+  queuePollMs?: number;
+}
+
+export function App({ api = defaultApiClient, queuePollMs = 1000 }: AppProps) {
   const [snapshot, setSnapshot] = useState<BookingStateSnapshot | null>(null);
   const [audit, setAudit] = useState<AuditEvent[]>([]);
   const [activeProposal, setActiveProposal] = useState<Proposal | null>(null);
   const [lastIntake, setLastIntake] = useState<DisruptionIntakeResponse | null>(null);
   const [concurrencyResult, setConcurrencyResult] = useState<ConcurrencyDemoResult | null>(null);
   const [busy, setBusy] = useState(false);
+  const [host, setHost] = useState(INITIAL_HOST);
+  const [locked, setLocked] = useState(false);
+  const mounted = useRef(true);
   const [banner, setBanner] = useState<{ kind: 'error' | 'success'; text: string } | null>(null);
 
   const refresh = useCallback(async () => {
@@ -28,6 +55,7 @@ export function App({ api = defaultApiClient }: { api?: KohraApiClient }) {
       const [st, aud] = await Promise.all([api.getState(), api.getAudit()]);
       setSnapshot(st);
       setAudit(aud);
+      setLocked(false);
       if (st.proposals.length > 0) {
         const latest = st.proposals[st.proposals.length - 1];
         setActiveProposal((prev) => {
@@ -36,6 +64,10 @@ export function App({ api = defaultApiClient }: { api?: KohraApiClient }) {
         });
       }
     } catch (err) {
+      if (err instanceof UnauthenticatedError) {
+        setLocked(true);
+        return;
+      }
       setBanner({
         kind: 'error',
         text: err instanceof Error ? err.message : 'Unable to reach Kohra backend services.',
@@ -43,9 +75,36 @@ export function App({ api = defaultApiClient }: { api?: KohraApiClient }) {
     }
   }, [api]);
 
+  /** Brings back a clarification that was still open when the page was closed or reloaded. */
+  const restoreOpenClarification = useCallback(async () => {
+    try {
+      const [latest] = await api.listOpenClarifications();
+      if (!latest) return;
+      const restored = await api.getDisruption(latest.eventId);
+      setLastIntake((current) => current ?? restored);
+    } catch {
+      // Only a convenience: refresh() already reports an unreachable backend
+    }
+  }, [api]);
+
   useEffect(() => {
+    mounted.current = true;
     void refresh();
-  }, [refresh]);
+    void restoreOpenClarification();
+    return () => {
+      mounted.current = false;
+    };
+  }, [refresh, restoreOpenClarification]);
+
+  /** With SQS intake the API only confirms receipt, so wait for the worker's result. */
+  async function waitForResult(response: DisruptionIntakeResponse): Promise<DisruptionIntakeResponse> {
+    let current = response;
+    for (let i = 0; i < QUEUE_POLL_ATTEMPTS && mounted.current && IN_PROGRESS.has(current.status); i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, queuePollMs));
+      current = await api.getDisruption(response.eventId);
+    }
+    return current;
+  }
 
   async function handleLoadSampleData() {
     setBusy(true);
@@ -65,17 +124,19 @@ export function App({ api = defaultApiClient }: { api?: KohraApiClient }) {
     }
   }
 
-  async function handleDisruptionSubmit(message: string, clarificationReply?: string) {
+  async function submitDisruption(submission: DisruptionSubmission) {
     setBusy(true);
     setBanner(null);
     try {
-      const resp = await api.submitDisruption({ message, clarificationReply });
+      const resp = await waitForResult(await api.submitDisruption(submission));
       setLastIntake(resp);
       if (resp.proposal) {
         setActiveProposal(resp.proposal);
       }
       if (resp.error) {
         setBanner({ kind: 'error', text: resp.error });
+      } else if (IN_PROGRESS.has(resp.status)) {
+        setBanner({ kind: 'error', text: `Event ${resp.eventId} is still queued. Check back shortly.` });
       }
       await refresh();
     } catch (err) {
@@ -85,20 +146,21 @@ export function App({ api = defaultApiClient }: { api?: KohraApiClient }) {
     }
   }
 
-  async function handleApproveAndCommit(proposalId: string, hostActor: string, authToken: string) {
-    if (!activeProposal) return;
+  async function handleApproveAndCommit({ proposalId, sourceStateVersion }: Proposal) {
     setBusy(true);
     setBanner(null);
     try {
       const res = await api.approveAndCommit(proposalId, {
-        hostActor,
-        authToken,
-        expectedVersion: activeProposal.sourceStateVersion,
+        ...host,
+        expectedVersion: sourceStateVersion,
         reason: 'Explicitly approved by host coordinator',
       });
       setBanner({
         kind: 'success',
-        text: `Proposal ${proposalId} committed by Java booking service → state v${res.commit.newStateVersion}.`,
+        text:
+          res.commit.status === 'COMMITTED'
+            ? `Proposal ${proposalId} committed by Java booking service → state v${res.commit.newStateVersion}.`
+            : `Proposal ${proposalId}: ${res.commit.message}`,
       });
       await refresh();
     } catch (err) {
@@ -112,11 +174,11 @@ export function App({ api = defaultApiClient }: { api?: KohraApiClient }) {
     }
   }
 
-  async function handleReject(proposalId: string, hostActor: string, authToken: string, reason: string) {
+  async function handleReject(proposalId: string, reason: string) {
     setBusy(true);
     setBanner(null);
     try {
-      await api.rejectProposal(proposalId, { hostActor, authToken, reason });
+      await api.rejectProposal(proposalId, { ...host, reason });
       setBanner({
         kind: 'success',
         text: `Proposal ${proposalId} rejected. Confirmed booking state remains unchanged.`,
@@ -142,6 +204,40 @@ export function App({ api = defaultApiClient }: { api?: KohraApiClient }) {
       setBusy(false);
     }
   }
+
+  /** Runs one change, reports the outcome and reloads the state either way. */
+  async function runChange(change: () => Promise<string>, failure: string) {
+    setBusy(true);
+    setBanner(null);
+    try {
+      setBanner({ kind: 'success', text: await change() });
+    } catch (err) {
+      setBanner({ kind: 'error', text: err instanceof Error ? err.message : failure });
+    } finally {
+      await refresh();
+      setBusy(false);
+    }
+  }
+
+  const handleSimulateStateChange = () =>
+    runChange(async () => {
+      const res = await api.simulateStateChange();
+      return `Bookings moved from v${res.previousStateVersion} to v${res.stateVersion}. Now stale: ${
+        res.staleProposalIds.join(', ') || 'none'
+      }. Approving a stale proposal is refused.`;
+    }, 'State change simulation failed.');
+
+  const handleAssign = (guestId: string, cabId: string, pickupTime: string) =>
+    runChange(async () => {
+      await api.allocateSeat({ ...host, guestId, cabId, pickupTime });
+      return `Assigned ${snapshot?.guests.find((g) => g.guestId === guestId)?.name ?? guestId} to ${cabId}.`;
+    }, 'Assignment failed.');
+
+  const handleRelease = (allocationId: string, guestName: string) =>
+    runChange(async () => {
+      await api.releaseAllocation(allocationId, host);
+      return `Released ${guestName}. They need a new cab.`;
+    }, 'Release failed.');
 
   return (
     <div className="min-h-screen bg-[#F6F5F0] text-[#172226]">
@@ -204,15 +300,26 @@ export function App({ api = defaultApiClient }: { api?: KohraApiClient }) {
           </div>
         )}
 
-        {snapshot ? (
+        {locked ? (
+          <AccessTokenPrompt
+            onSubmit={(token) => {
+              setAccessToken(token);
+              void refresh();
+              void restoreOpenClarification();
+            }}
+          />
+        ) : snapshot ? (
           <>
             <DashboardStats snapshot={snapshot} />
 
             <DisruptionIntake
-              onSubmit={handleDisruptionSubmit}
+              onSubmit={(message, weights) => submitDisruption({ message, weights })}
+              onClarify={(eventId, clarificationReply) => submitDisruption({ eventId, clarificationReply })}
               loading={busy}
               lastResponse={lastIntake}
             />
+
+            <HostAccess host={host} onChange={setHost} />
 
             {activeProposal && (
               <ProposalReview
@@ -224,13 +331,24 @@ export function App({ api = defaultApiClient }: { api?: KohraApiClient }) {
               />
             )}
 
-            <CabFleetGrid snapshot={snapshot} />
+            {snapshot.proposals.length > 0 && (
+              <ProposalHistory
+                proposals={snapshot.proposals}
+                activeProposalId={activeProposal?.proposalId}
+                currentStateVersion={snapshot.stateVersion}
+                onSelect={setActiveProposal}
+              />
+            )}
+
+            <CabFleetGrid snapshot={snapshot} busy={busy} onAssign={handleAssign} onRelease={handleRelease} />
 
             <AuditHistory
               events={audit}
               concurrencyResult={concurrencyResult}
               busy={busy}
+              pendingProposalCount={snapshot.proposals.filter((p) => p.status === 'AWAITING_APPROVAL').length}
               onRunConcurrencyTest={handleRunConcurrencyTest}
+              onSimulateStateChange={handleSimulateStateChange}
             />
           </>
         ) : (

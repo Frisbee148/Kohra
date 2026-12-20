@@ -1,0 +1,42 @@
+name: Deploy to AWS
+on:
+  workflow_dispatch:
+    inputs:
+      alert_email:
+        description: Email for budget alerts and alarms
+        required: true
+      llm_provider:
+        description: bedrock runs the live agent; local runs without any model
+        type: choice
+        options: [bedrock, local]
+        default: bedrock
+      demo_endpoints:
+        description: Enable sample-data reset and reliability demos
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency: deploy
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "21", cache: maven }
+      - uses: aws-actions/setup-sam@v2
+        with: { use-installer: true }
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ap-south-1
+      - run: ./scripts/deploy.sh
+        env:
+          ALERT_EMAIL: ${{ inputs.alert_email }}
+          LLM_PROVIDER: ${{ inputs.llm_provider }}
+          DEMO_ENDPOINTS: ${{ inputs.demo_endpoints }}

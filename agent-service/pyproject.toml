@@ -5,18 +5,22 @@ description = "Kohra AI agent orchestration, Google OR-Tools optimizer, and dete
 requires-python = ">=3.12,<3.14"
 dependencies = [
     "ortools>=9.11.4210",
-    "strands-agents>=0.1.0",
+    "strands-agents>=1.70.0",
     "boto3>=1.35.0",
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.32.0",
     "httpx>=0.28.0",
     "pydantic>=2.10.0",
+    "mangum>=0.19",
+    "cedarpy>=4",
 ]
 
 [dependency-groups]
 dev = [
+    "moto[server,sqs,stepfunctions]>=5",
     "pytest>=8.3.0",
     "pytest-asyncio>=0.24.0",
+    "pyyaml>=6.0.5",
 ]
 
 [build-system]
